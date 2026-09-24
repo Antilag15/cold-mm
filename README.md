@@ -18,6 +18,14 @@ Everything is server-rendered Flask + vanilla JS. No Node, no build step.
 ## Quick start
 
 ```bash
+python start.py
+```
+
+The first run creates `.venv`, installs `requirements.txt` and copies
+`.env.example` to `.env`; later runs just start the server. The manual
+equivalent:
+
+```bash
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 copy .env.example .env

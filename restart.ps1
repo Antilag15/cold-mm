@@ -20,7 +20,7 @@ $python = Join-Path $root ".venv\Scripts\python.exe"
 $log = Join-Path $root "data\server.log"
 
 if (-not (Test-Path $python)) {
-    Write-Host "No virtual environment found. Run start.bat once to create it." -ForegroundColor Red
+    Write-Host "No virtual environment found. Run 'python start.py' once to create it." -ForegroundColor Red
     exit 1
 }
 
