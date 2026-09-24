@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{% block title %}{{ cfg.SITE_NAME }}{% endblock %}</title>
+<meta name="theme-color" content="#07090d" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f5f7fa" media="(prefers-color-scheme: light)">
+{% block meta %}{% endblock %}
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{ asset('static/css/app.css') }}">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%237cc4ff'/><path d='M6 16h20M16 6v20M22.7 19.3 19.3 16l3.4-3.3M9.3 12.7l3.4 3.3-3.4 3.3M19.3 9.3 16 12.7l-3.3-3.4M12.7 22.7 16 19.3l3.3 3.4' stroke='%2304111c' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<script src="{{ asset('static/js/theme.js') }}"></script>
+</head>
+<body{% block body_attrs %}{% endblock %}>
+{% include "partials/icons.html" %}
+<a class="skip-link" href="#main">Skip to content</a>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="brand" href="{{ nav_home | default('/') }}" aria-label="{{ cfg.SITE_NAME }} home">
+      <span class="logo">{{ icon("snowflake") }}</span>
+      <span class="brand-name">{{ cfg.SITE_NAME }}</span>
+    </a>
+    {% block nav_badge %}{% endblock %}
+    <span class="spacer"></span>
+    {% block nav_links %}{% endblock %}
+    <span id="themeSlot"></span>
+    {% block nav_actions %}{% endblock %}
+    {% block nav_menu %}{% endblock %}
+  </div>
+</nav>
+
+{% block content %}{% endblock %}
+
+<div id="toasts" aria-live="polite"></div>
+<script>window.CFG = {{ client_config | tojson }};{% block page_data %}{% endblock %}</script>
+<script src="{{ asset('static/js/common.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

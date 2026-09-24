@@ -1,0 +1,13 @@
+# Runtime (needed to run the site)
+flask>=3.0
+requests>=2.31
+coincurve>=20.0
+qrcode>=7.4
+# Image re-encoding for chat evidence and profile photos (app/uploads.py)
+pillow>=10.0
+
+# Helper for tools/newwallet.py (generating your BIP39 escrow phrase)
+mnemonic>=0.20
+
+# Production WSGI server - uncomment when you deploy behind nginx/Caddy
+# waitress>=3.0

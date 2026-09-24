@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Terms — {{ cfg.SITE_NAME }}{% endblock %}
+{% block nav_links %}<a class="navlink" href="/">{{ icon("arrow-left") }} Home</a>{% endblock %}
+
+{% block content %}
+<main class="wrap wrap-narrow prose" id="main">
+  <div class="overline">{{ icon("file") }} Terms</div>
+  <h1 class="page-title">Terms &amp; escrow rules</h1>
+  <p class="lead">These apply to every deal opened on {{ cfg.SITE_NAME }}.</p>
+
+  <div class="card">
+    <h3>{{ icon("wallet") }} How custody works</h3>
+    <p class="dim" style="margin:0">Each deal derives its own Litecoin address from the
+      platform's HD wallet. The sender's funds sit at that address until the sender
+      releases them, both parties agree to cancel, or a moderator resolves a dispute.
+      The operator of this instance controls the wallet keys — only use an instance
+      you trust.</p>
+  </div>
+
+  <div class="card">
+    <h3>{{ icon("clipboard") }} Deal rules</h3>
+    <ul>
+      <li>Roles, terms and amount must be confirmed by both parties before an invoice is issued.</li>
+      <li>"No refund" alone is not a valid TOS. Disclose product, costs and requirements upfront.</li>
+      <li>The receiver may edit their custom TOS at most three times.</li>
+      <li>Payments are only recognised when sent to the address shown in the deal room.</li>
+      <li>Underpayments are flagged and require a moderator.</li>
+      <li>On-chain network fees are deducted from the payout.</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3>{{ icon("shield") }} Safety</h3>
+    <ul>
+      <li>Staff never message you first, and never ask for payment outside a deal room.</li>
+      <li>Never join a voice call at the request of a trading partner.</li>
+      <li>Never share your sign-in code — it is the only thing protecting your account.</li>
+      <li>Add a backup contact so a moderator can verify you if you lose email access.</li>
+    </ul>
+  </div>
+
+  <div class="warnbox">
+    <b>Cryptocurrency payments are irreversible.</b> Once a release is confirmed,
+    the transaction is broadcast and cannot be undone by anyone, including moderators.
+  </div>
+</main>
+{% endblock %}

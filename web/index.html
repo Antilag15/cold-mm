@@ -1,0 +1,306 @@
+{% extends "base.html" %}
+{% block title %}{{ cfg.SITE_NAME }} — {{ cfg.SITE_TAGLINE }}{% endblock %}
+{% block meta %}
+<meta name="description" content="{{ cfg.SITE_NAME }} holds Litecoin in escrow between two traders and releases it only when the buyer confirms delivery.">
+{% endblock %}
+{% block body_attrs %} class="landing"{% endblock %}
+
+{% block nav_links %}
+  <a class="navlink desk" href="#how">How it works</a>
+  <a class="navlink desk" href="#features">Security</a>
+  <a class="navlink desk" href="#coins">Coins</a>
+  <a class="navlink desk" href="#faq">FAQ</a>
+{% endblock %}
+
+{% block nav_actions %}
+  <a class="btn btn-sm btn-primary nav-cta" href="#signin">Sign in</a>
+{% endblock %}
+
+{% block nav_menu %}
+  <button class="nav-toggle" id="navToggle" aria-expanded="false"
+          aria-controls="navSheet" aria-label="Open the menu">
+    <span></span><span></span><span></span>
+  </button>
+{% endblock %}
+
+{% block content %}
+<div class="nav-sheet" id="navSheet" hidden>
+  <a href="#how">How it works</a>
+  <a href="#features">Security</a>
+  <a href="#coins">Coins</a>
+  <a href="#faq">FAQ</a>
+  <a href="/tos">Terms</a>
+  <a href="#signin" class="sheet-cta">Sign in or create an account</a>
+</div>
+
+<!-- ---------------------------------------------------------------- hero -->
+<header class="hero" id="main">
+  <div class="hero-inner">
+    <div class="hero-copy">
+      <div class="eyebrow">
+        <span class="live-dot"></span>
+        Live on Litecoin {{ cfg.NETWORK }}
+        <span class="eyebrow-sep"></span>
+        <span id="pricePill" class="mono">loading rate…</span>
+      </div>
+      <h1>Crypto deals, held safe <span class="accent">until delivery.</span></h1>
+      <p class="sub">
+        {{ cfg.SITE_NAME }} holds the buyer's Litecoin at an address made for
+        that deal alone, tells the seller when it is safe to deliver, and pays
+        out the moment the buyer confirms.
+      </p>
+      <ul class="trust">
+        <li>{{ icon("check") }} A fresh escrow address for every deal</li>
+        <li>{{ icon("check") }} Released only when the sender says so</li>
+        <li>{{ icon("check") }} Disputes reviewed by a moderator</li>
+      </ul>
+      <dl class="stats">
+        <div><dt>Deals settled</dt><dd id="statDeals">—</dd></div>
+        <div><dt>Escrowed</dt><dd id="statVolume">—</dd></div>
+        <div><dt>Traders</dt><dd id="statUsers">—</dd></div>
+      </dl>
+    </div>
+
+    <!-- sign in: the page's one real action, so it lives above the fold -->
+    <div class="signin-card card" id="signin">
+      <div class="signin-icon">{{ icon("lock") }}</div>
+      <h2>Sign in or create an account</h2>
+      <p class="muted">No password. We email you a 6-digit code, and your
+        account is created the first time you use it.</p>
+
+      <div id="stepEmail">
+        <label class="field"><span>Email address</span>
+          <input type="email" id="email" placeholder="you@example.com" autocomplete="email">
+        </label>
+        <button class="btn btn-primary btn-block btn-lg" id="sendCode">
+          Email me a code {{ icon("arrow-right") }}</button>
+      </div>
+
+      <div id="stepCode" class="hidden">
+        <p class="muted sent-note">
+          {{ icon("mail") }} Code sent to <b id="sentTo" class="dim"></b>
+          · <a href="#" id="changeEmail">change</a></p>
+        <label class="field"><span>6-digit code</span>
+          <input type="text" id="code" class="code-input" maxlength="6"
+                 inputmode="numeric" autocomplete="one-time-code" placeholder="000000">
+        </label>
+        <button class="btn btn-primary btn-block btn-lg" id="verifyCode">Verify and sign in</button>
+        <p class="muted centred"><a href="#" id="resend">Resend code</a></p>
+        <div id="devCode" class="warnbox hidden"></div>
+      </div>
+
+      <p class="fine">By continuing you agree to the <a href="/tos">escrow terms</a>.</p>
+    </div>
+  </div>
+</header>
+
+<main>
+  <!-- -------------------------------------------------------- how it works -->
+  <section class="section" id="how">
+    <div class="wrap-wide split">
+      <div>
+        <div class="section-head left reveal">
+          <div class="kicker">How it works</div>
+          <h2>Four steps, and nobody has to trust the other side.</h2>
+          <p>The money waits at an address neither trader controls until the
+             deal is done.</p>
+        </div>
+        <ol class="steps">
+          <li class="reveal">
+            <span class="step-n">1</span>
+            <div><h3>Open a deal</h3>
+              <p>Describe the trade and invite your partner by <b>@username</b>
+                 or email. A username invite reserves the seat for them.</p></div>
+          </li>
+          <li class="reveal">
+            <span class="step-n">2</span>
+            <div><h3>Agree the terms</h3>
+              <p>Both sides confirm the roles, the seller writes the terms and
+                 the buyer states the amount. Only then is an invoice issued.</p></div>
+          </li>
+          <li class="reveal">
+            <span class="step-n">3</span>
+            <div><h3>Fund the escrow</h3>
+              <p>The buyer pays the exact LTC amount to the deal's own address.
+                 The chain confirms it — nobody has to say "I paid".</p></div>
+          </li>
+          <li class="reveal">
+            <span class="step-n">4</span>
+            <div><h3>Deliver and release</h3>
+              <p>The seller delivers in the deal room. The buyer releases, and
+                 the payout is signed and broadcast on-chain.</p></div>
+          </li>
+        </ol>
+      </div>
+
+      <!-- An illustration of the ledger a real deal room keeps, labelled as
+           an example: nothing on this page pretends to be live data except
+           the numbers fetched from /api/stats. -->
+      <div class="ledger card reveal" aria-label="Example of a deal's timeline">
+        <div class="ledger-head">
+          <div>
+            <div class="ledger-title">Example deal</div>
+            <div class="mono muted">{{ cfg.DEAL_PREFIX }}-1-7Q2KX9LM4TZA</div>
+          </div>
+          <span class="badge green">Completed</span>
+        </div>
+        <ol class="ledger-list">
+          <li class="done"><span class="node">{{ icon("check") }}</span>
+            <div><b>Deal opened</b><span>Seller invited by @username</span></div></li>
+          <li class="done"><span class="node">{{ icon("check") }}</span>
+            <div><b>Roles, terms and amount agreed</b><span>$25.00 · both sides confirmed</span></div></li>
+          <li class="done"><span class="node">{{ icon("check") }}</span>
+            <div><b>Invoice issued</b><span class="mono">0.40225261 LTC → Ld7x…u2Hq</span></div></li>
+          <li class="done"><span class="node">{{ icon("check") }}</span>
+            <div><b>Payment confirmed on-chain</b><span>1 of 1 confirmation · funds secured</span></div></li>
+          <li class="done"><span class="node">{{ icon("check") }}</span>
+            <div><b>Released to the seller</b><span>Payout broadcast · network fee deducted</span></div></li>
+        </ol>
+      </div>
+    </div>
+  </section>
+
+  <!-- ------------------------------------------------------------ features -->
+  <section class="section section-alt" id="features">
+    <div class="wrap-wide">
+      <div class="section-head reveal">
+        <div class="kicker">Security</div>
+        <h2>Built for trading with strangers</h2>
+        <p>Every part of a deal is designed so neither side has to take the
+           other at their word.</p>
+      </div>
+      <div class="grid grid-3">
+        <div class="feature card reveal"><div class="ico">{{ icon("wallet") }}</div>
+          <h3>One address per deal</h3>
+          <p>Each deal derives its own address from an HD wallet at
+             <code class="chip">m/44'/2'/0'</code>. Funds are never pooled with another trade.</p></div>
+        <div class="feature card reveal"><div class="ico">{{ icon("activity") }}</div>
+          <h3>Confirmed by the chain</h3>
+          <p>One tap scans the blockchain. A deal is marked funded only once
+             the payment has enough confirmations.</p></div>
+        <div class="feature card reveal"><div class="ico">{{ icon("users") }}</div>
+          <h3>Both sides must agree</h3>
+          <p>Roles, terms and amount are each confirmed by both parties before
+             an invoice exists.</p></div>
+        <div class="feature card reveal"><div class="ico">{{ icon("message") }}</div>
+          <h3>A room with a record</h3>
+          <p>Chat live, drop in screenshots as evidence. Everything is kept for
+             a moderator to read.</p></div>
+        <div class="feature card reveal"><div class="ico">{{ icon("scale") }}</div>
+          <h3>Human dispute review</h3>
+          <p>Open a dispute and the funds freeze until a moderator reviews the
+             transcript and decides.</p></div>
+        <div class="feature card reveal"><div class="ico">{{ icon("receipt") }}</div>
+          <h3>Nothing hidden</h3>
+          <p>The exact LTC amount, the live rate and the network fee are shown
+             before anything moves.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- --------------------------------------------------------------- coins -->
+  <section class="section" id="coins">
+    <div class="wrap-wide">
+      <div class="coins card reveal">
+        <div>
+          <div class="kicker">Supported coins</div>
+          <h2>Litecoin today.</h2>
+          <p class="muted">We would rather ship one chain that works than five
+             that half-work. Others follow when they are ready.</p>
+        </div>
+        <div class="coin-list">
+          <div class="coin is-live"><span class="sym sym-ltc">Ł</span>
+            <span class="name">Litecoin</span><span class="badge green">Live</span></div>
+          <div class="coin"><span class="sym">₿</span>
+            <span class="name">Bitcoin</span><span class="badge grey">Planned</span></div>
+          <div class="coin"><span class="sym">Ξ</span>
+            <span class="name">Ethereum</span><span class="badge grey">Planned</span></div>
+          <div class="coin"><span class="sym">₮</span>
+            <span class="name">USDT</span><span class="badge grey">Planned</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ----------------------------------------------------------------- faq -->
+  <section class="section section-alt" id="faq">
+    <div class="wrap-wide split faq-split">
+      <div class="section-head left reveal">
+        <div class="kicker">FAQ</div>
+        <h2>Questions, answered</h2>
+        <p>Anything else? Open a deal and ask a moderator from inside the room.</p>
+      </div>
+      <div class="faq-list" id="faqList">
+        <div class="faq-item">
+          <button class="faq-q" aria-expanded="false">What is {{ cfg.SITE_NAME }}?{{ icon("plus", "sign") }}</button>
+          <div class="faq-a"><div>An automated middleman for Litecoin trades. It holds
+            the buyer's coins at an address created for that deal alone, and releases
+            them to the seller only when the buyer confirms delivery — or back to the
+            buyer if both sides agree to cancel.</div></div>
+        </div>
+        <div class="faq-item">
+          <button class="faq-q" aria-expanded="false">How does creating a deal work?{{ icon("plus", "sign") }}</button>
+          <div class="faq-a"><div>Open a ticket describing the trade and invite your
+            partner by @username or email. You each pick a role (sending or receiving),
+            the receiver writes the terms, the sender states the amount, and both
+            confirm. Only then is an invoice issued.</div></div>
+        </div>
+        <div class="faq-item">
+          <button class="faq-q" aria-expanded="false">How is my payment verified?{{ icon("plus", "sign") }}</button>
+          <div class="faq-a"><div>Each deal has its own address, so any payment to it
+            belongs to that deal — no memos or reference codes. Tap
+            <b>Check for payments</b> and the site scans the blockchain for two
+            minutes, marking the deal funded once the payment has enough
+            confirmations. Nobody can mark a deal paid by hand.</div></div>
+        </div>
+        <div class="faq-item">
+          <button class="faq-q" aria-expanded="false">What if the other person scams me?{{ icon("plus", "sign") }}</button>
+          <div class="faq-a"><div>Open a dispute. The funds freeze immediately and a
+            moderator reviews the full transcript and any evidence either side
+            uploaded, then releases or refunds. Keep every conversation inside the
+            deal room — it is the only record a moderator can read.</div></div>
+        </div>
+        <div class="faq-item">
+          <button class="faq-q" aria-expanded="false">What are the fees?{{ icon("plus", "sign") }}</button>
+          <div class="faq-a"><div>You always see the exact LTC amount and the live
+            USD rate before paying. The Litecoin network fee is deducted from the
+            payout and shown on the release receipt.</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ----------------------------------------------------------------- cta -->
+  <section class="section">
+    <div class="wrap-wide">
+      <div class="cta reveal">
+        <h2>Open your first deal in under a minute.</h2>
+        <p class="dim">Sign in with your email — no password, no wallet to connect.</p>
+        <a class="btn btn-primary btn-lg" href="#signin">Get started {{ icon("arrow-right") }}</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="footer-inner">
+    <div>
+      <div class="brand footer-brand"><span class="logo">{{ icon("snowflake") }}</span> {{ cfg.SITE_NAME }}</div>
+      <p class="muted">Automated Litecoin escrow for fast, safe digital deals.</p>
+    </div>
+    <nav class="footer-links" aria-label="Footer">
+      <a href="#how">How it works</a>
+      <a href="#features">Security</a>
+      <a href="#coins">Coins</a>
+      <a href="#faq">FAQ</a>
+      <a href="/tos">Terms</a>
+    </nav>
+  </div>
+  <div class="footer-legal">
+    <span>© {{ cfg.SITE_NAME }}</span>
+    <span id="netLine" class="mono">{{ cfg.NETWORK }}</span>
+  </div>
+</footer>
+{% endblock %}
+
+{% block scripts %}<script src="{{ asset('static/js/landing.js') }}"></script>{% endblock %}

@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}{{ code }} — {{ cfg.SITE_NAME }}{% endblock %}
+
+{% block content %}
+<main class="wrap wrap-narrow empty-page" id="main">
+  <div class="empty">
+    <div class="empty-ico">{{ icon(icon_name) }}</div>
+    <h1>{{ code }}</h1>
+    <p class="lead">{{ message }}</p>
+    <div class="row">
+      <a class="btn btn-primary" href="/dashboard">{{ icon("arrow-left") }} Back to your deals</a>
+      <a class="btn" href="/">Home</a>
+    </div>
+  </div>
+</main>
+{% endblock %}

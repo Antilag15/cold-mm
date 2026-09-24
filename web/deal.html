@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+{% block body_attrs %} class="app"{% endblock %}
+{% set nav_home = "/dashboard" %}
+{% block title %}{{ deal_code }} — {{ cfg.SITE_NAME }}{% endblock %}
+
+{% block nav_links %}
+  <span class="price-tag desk" id="price"></span>
+  <a class="navlink" href="/dashboard">{{ icon("arrow-left") }} <span class="desk">All deals</span></a>
+{% endblock %}
+
+{% block nav_actions %}
+  <button class="btn btn-sm btn-ghost btn-icon" onclick="logout()" title="Sign out"
+          aria-label="Sign out">{{ icon("log-out") }}</button>
+{% endblock %}
+
+{% block content %}
+<div class="deal-shell" id="main">
+  <div class="channel">
+    <div class="channel-head">
+      <span class="hash">{{ icon("hash") }}</span>
+      <span class="name" id="chName">deal</span>
+      <span class="sep"></span>
+      <span class="topic" id="chTopic">{{ deal_code }}</span>
+      <span class="spacer"></span>
+      <span class="live off" id="liveDot" title="Connecting…"></span>
+      <span id="chStatus"></span>
+      <a class="btn btn-sm btn-ghost details-link" href="#dealSide">{{ icon("info") }} Details</a>
+    </div>
+
+    <div class="feed" id="feed">
+      <div class="muted" style="padding:20px 0"><span class="spin"></span> Loading deal…</div>
+    </div>
+
+    <div class="actions-bar">
+      <div id="statusStrip"></div>
+      <div class="actions-title" id="actionsTitle">Actions</div>
+      <div class="actions-row" id="actions"></div>
+      <div class="tray hidden" id="tray"></div>
+      <div class="composer">
+        <button class="btn attach" id="attachBtn" title="Attach a screenshot or file"
+                aria-label="Attach a screenshot or file">{{ icon("paperclip") }}</button>
+        <input type="file" id="fileInput" class="hidden" multiple
+               accept="image/*,.pdf,.txt,.log">
+        <input type="text" id="chatInput" maxlength="1500"
+               aria-label="Message the deal room"
+               placeholder="Message the deal room, or drop a screenshot…">
+        <button class="btn btn-primary btn-sm" id="chatSend">{{ icon("send") }} Send</button>
+      </div>
+    </div>
+  </div>
+
+  <aside class="side" id="dealSide" aria-label="Deal details">
+    <section class="side-block">
+      <h3>{{ icon("clipboard") }} Deal</h3>
+      <div class="kv"><span>Deal ID</span><b class="mono" style="font-size:12.5px" id="sCode">—</b></div>
+      <div class="kv"><span>Ticket</span><b class="mono" id="sTicket">—</b></div>
+      <div class="kv"><span>Status</span><b id="sStatus">—</b></div>
+      <div class="kv"><span>Amount</span><b class="mono" id="sAmount">—</b></div>
+      <div class="kv"><span>In LTC</span><b class="mono" id="sLtc">—</b></div>
+      <div class="kv"><span>Network</span><b id="sNet">—</b></div>
+    </section>
+
+    <section class="side-block">
+      <h3>{{ icon("users") }} Parties</h3>
+      <div id="sParties"></div>
+    </section>
+
+    <section class="side-block">
+      <h3>{{ icon("activity") }} Progress</h3>
+      <div class="progress" id="sProgress"></div>
+    </section>
+
+    <section class="side-block">
+      <h3>{{ icon("wallet") }} Escrow address</h3>
+      <div id="sAddress" class="muted">Issued once the amount is agreed.</div>
+    </section>
+
+    <section class="side-block">
+      <h3>{{ icon("shield") }} Stay safe</h3>
+      <p class="muted">Staff never message you first. Never pay an address that
+        did not appear in this room, and keep every negotiation here — it is
+        the only record a moderator can read.</p>
+    </section>
+  </aside>
+</div>
+{% endblock %}
+
+{% block page_data %}
+window.DEAL_CODE = {{ deal_code | tojson }};
+window.ME = {{ user | tojson }};
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset('static/js/chat.js') }}"></script>
+<script src="{{ asset('static/js/deal.js') }}"></script>
+{% endblock %}

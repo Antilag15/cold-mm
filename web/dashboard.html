@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block body_attrs %} class="app"{% endblock %}
+{% set nav_home = "/dashboard" %}
+{% block title %}Deals — {{ cfg.SITE_NAME }}{% endblock %}
+
+{% block nav_badge %}<span class="pill">{{ icon("globe") }} {{ cfg.NETWORK }}</span>{% endblock %}
+
+{% block nav_links %}
+  <span class="price-tag desk" id="price"></span>
+  {% if user.is_admin %}<a class="navlink desk" href="/admin">{{ icon("shield") }} Moderation</a>{% endif %}
+{% endblock %}
+
+{% block nav_actions %}
+  <button class="btn btn-sm btn-user" onclick="openProfile()" title="Your profile">
+    <img src="{{ user.avatar_url }}" alt="">
+    <span class="desk">{{ user.username }}</span>
+  </button>
+  <button class="btn btn-sm btn-ghost btn-icon" onclick="logout()" title="Sign out"
+          aria-label="Sign out">{{ icon("log-out") }}</button>
+{% endblock %}
+
+{% block content %}
+<main class="wrap" id="main">
+  <div class="page-head">
+    <div>
+      <div class="overline">{{ icon("user") }} @{{ user.username }}
+        · {{ user.deals_done }} completed
+        · {% if user.rating %}{{ user.rating }}★ rating{% else %}no rating yet{% endif %}</div>
+      <h1>Your deals</h1>
+    </div>
+    <div class="row">
+      <button class="btn" onclick="openJoin()">{{ icon("hash") }} Join with deal ID</button>
+      <button class="btn btn-primary" onclick="openCreate()">{{ icon("plus") }} New deal</button>
+    </div>
+  </div>
+
+  <div class="grid grid-4 stat-row" id="miniStats"></div>
+
+  <section class="card table-card">
+    <div class="table-bar">
+      <h2>Deals</h2>
+      <div class="seg" id="dealFilter" role="tablist" aria-label="Filter deals">
+        <button class="on" data-filter="all" role="tab" aria-selected="true">All<span class="n" data-n="all"></span></button>
+        <button data-filter="active" role="tab" aria-selected="false">Active<span class="n" data-n="active"></span></button>
+        <button data-filter="closed" role="tab" aria-selected="false">Closed<span class="n" data-n="closed"></span></button>
+      </div>
+    </div>
+    <div class="table-scroll">
+      <table class="list deals">
+        <thead>
+          <tr><th>Deal</th><th>Role</th><th>Partner</th>
+              <th class="num">Amount</th><th>Status</th><th class="num">Updated</th></tr>
+        </thead>
+        <tbody id="rows">
+          <tr class="empty-row"><td colspan="6" class="muted cell-pad">Loading…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="infobox" style="margin-top:18px">
+    {{ icon("shield-check") }}
+    <div><b>Only ever pay the address shown inside the deal room</b>, and only after
+    both sides have confirmed the roles and the amount. {{ cfg.SITE_NAME }} will never
+    message you first or ask for a payment anywhere else.</div>
+  </div>
+</main>
+{% endblock %}
+
+{% block page_data %}
+window.ME = {{ user | tojson }};
+{% endblock %}
+
+{% block scripts %}<script src="{{ asset('static/js/dashboard.js') }}"></script>{% endblock %}

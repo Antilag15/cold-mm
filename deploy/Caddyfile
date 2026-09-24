@@ -1,0 +1,51 @@
+# Cold MM — reverse proxy and TLS
+#
+#   sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
+#   sudo systemctl reload caddy
+#
+# Change example.com below to your domain. Point its A record at this server
+# first — Caddy fetches the certificate on the first request and needs the DNS
+# to already resolve here.
+
+example.com {
+
+	# Do not compress the event stream. gzip buffers, and a buffered SSE
+	# stream is a deal room that silently stops updating: the live dot goes
+	# grey and both sides fall back to polling every four seconds.
+	@compressible not path /api/deals/*/stream
+	encode @compressible gzip zstd
+
+	# Chat attachments are capped at UPLOAD_MAX_MB (8 by default) and the app
+	# adds its own headroom; this is the outer bound so an oversized upload is
+	# refused at the edge instead of being read into the app first.
+	request_body {
+		max_size 12MB
+	}
+
+	header {
+		# Caddy serves HTTPS but does not ask browsers to remember it.
+		# Remove this line while you are still testing with a temporary
+		# domain — it is cached by the browser and hard to undo.
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:8000 {
+		# Required for server-sent events. Without it Caddy holds the
+		# response until the buffer fills, which for a stream is never.
+		flush_interval -1
+
+		# The app reads X-Forwarded-For for the IP it records against
+		# sign-in codes and in the moderator audit log (app/routes.py
+		# client_ip). Caddy sets it automatically; if you put anything
+		# else in front of Caddy, make sure it does too, or every entry
+		# will show the proxy's address.
+	}
+
+	log {
+		output file /var/log/caddy/coldmm.log {
+			roll_size 10MB
+			roll_keep 5
+		}
+	}
+}
