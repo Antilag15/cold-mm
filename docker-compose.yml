@@ -1,0 +1,87 @@
+# Cold MM on one server:  docker compose up -d --build
+#
+#   web     the site and API (waitress), healthcheck on /healthz?live=1
+#   worker  payment watcher + payout executor (python -m app.worker)
+#   caddy   HTTPS reverse proxy with automatic Let's Encrypt certificates
+#
+# The database is SQLite in the `data` volume, shared by web and worker
+# (WAL mode, one host). That is deliberate: there is no separate database
+# container because there is no database server - see README "Why SQLite".
+# Back it up with:  docker compose exec worker python tools/backup_db.py
+#
+# Configuration: the app reads ./.env (mounted read-only, parsed by the app
+# itself exactly as outside Docker). Set DOMAIN in your shell or in .env for
+# Caddy. Seeds can live in .env, or better in files under ./secrets/ - see
+# the commented `secrets:` blocks and README "Seeds in production".
+name: coldmm
+
+x-app: &app
+  build: .
+  image: coldmm:latest
+  restart: unless-stopped
+  init: true
+  volumes:
+    - data:/data
+    - ./.env:/app/.env:ro
+  environment:
+    APP_ENV: production
+    RUN_WORKER_IN_PROCESS: "false"
+    TRUSTED_PROXIES: "1"            # Caddy is the one hop in front
+  # secrets: [ltc_mnemonic, evm_mnemonic, solana_mnemonic]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  web:
+    <<: *app
+    expose: ["8000"]
+    # Uncomment to reach the app from the host without Caddy (e.g. behind
+    # your own proxy). Keep it on 127.0.0.1.
+    # ports: ["127.0.0.1:8000:8000"]
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.worker"]
+    # Lets an in-flight payout step finish and the lease be released.
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.worker", "--healthcheck"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
+    depends_on:
+      web:
+        condition: service_healthy   # web applies database migrations first
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+      UPSTREAM: web:8000
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+
+volumes:
+  data:
+  caddy_data:
+  caddy_config:
+
+# Seeds as Docker secrets instead of .env lines: put each phrase in its own
+# file (chmod 600), uncomment below and the `secrets:` line in x-app, and set
+# LTC_MNEMONIC_FILE=/run/secrets/ltc_mnemonic (etc.) in .env.
+# secrets:
+#   ltc_mnemonic:    { file: ./secrets/ltc_mnemonic }
+#   evm_mnemonic:    { file: ./secrets/evm_mnemonic }
+#   solana_mnemonic: { file: ./secrets/solana_mnemonic }

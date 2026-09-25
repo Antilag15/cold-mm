@@ -1,0 +1,18 @@
+# Cold MM - one database snapshot (run by coldmm-backup.timer).
+# Copy the snapshots in /srv/coldmm/data/backups off the server as well.
+
+[Unit]
+Description=Cold MM database backup
+
+[Service]
+Type=oneshot
+User=coldmm
+Group=coldmm
+WorkingDirectory=/srv/coldmm
+ExecStart=/srv/coldmm/.venv/bin/python tools/backup_db.py --keep 14
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/coldmm/data
+UMask=0077

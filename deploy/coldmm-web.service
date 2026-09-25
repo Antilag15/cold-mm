@@ -1,0 +1,47 @@
+# Cold MM - web process (site + API, waitress on 127.0.0.1:8000)
+#
+#   sudo cp deploy/coldmm-*.service deploy/coldmm-backup.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now coldmm-web coldmm-worker coldmm-backup.timer
+#
+# Assumes the checkout at /srv/coldmm, a virtualenv in /srv/coldmm/.venv and a
+# system user `coldmm`. Change WorkingDirectory/ExecStart/User/ReadWritePaths
+# together if yours differ. Settings come from /srv/coldmm/.env (APP_ENV=
+# production, HOST=127.0.0.1, PORT=8000, RUN_WORKER_IN_PROCESS=false,
+# TRUSTED_PROXIES=1). Caddy in front terminates HTTPS.
+
+[Unit]
+Description=Cold MM web
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=coldmm
+Group=coldmm
+WorkingDirectory=/srv/coldmm
+ExecStart=/srv/coldmm/.venv/bin/python run.py
+Restart=always
+RestartSec=5
+# run.py exits cleanly on SIGTERM.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+# --- hardening: this host holds the wallet seeds --------------------------
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# The only place the app writes: database, uploads, secret key, backups.
+ReadWritePaths=/srv/coldmm/data
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

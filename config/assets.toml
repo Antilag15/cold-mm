@@ -1,0 +1,284 @@
+# Networks and assets the escrow can hold.
+#
+# Everything chain-specific lives here rather than in code: RPC endpoints,
+# token contracts, decimals, confirmation depths, fees. Adding a coin on an
+# existing network is a new [asset."ID"] block; adding a network is a new
+# [network.x] block plus, for a new chain family, an adapter in app/chains/.
+#
+# NETWORK=mainnet|testnet in .env picks the matching sub-table of every network
+# and asset. Keys set in a sub-table override the ones above it.
+#
+# Most values can also be overridden from the environment without editing this
+# file (see .env.example):
+#   RPC_URLS_<NETWORK>=url1,url2        e.g. RPC_URLS_POLYGON
+#   CONFIRMATIONS_<NETWORK>=n           e.g. CONFIRMATIONS_BSC
+#   ASSET_<ID>_ENABLED=false            e.g. ASSET_USDT_BSC_ENABLED  ("-" -> "_")
+#   FEE_PERCENT_<ID>=1.5                escrow fee for that asset
+# and fees/confirmations can be changed at runtime in Admin -> Settings.
+#
+# Token contracts and decimals were checked on-chain (decimals(), symbol()) on
+# 2026-09-25. The worker re-checks decimals() at startup and refuses to watch
+# a token whose on-chain decimals disagree with this file.
+
+# ---------------------------------------------------------------- networks --
+
+[network.litecoin]
+family = "litecoin"
+name = "Litecoin"
+native_symbol = "LTC"
+native_decimals = 8
+block_seconds = 150
+poll_seconds = 60           # how often an open invoice is checked
+confirmations = 2           # REQUIRED_CONFIRMATIONS in .env overrides this
+
+  [network.litecoin.mainnet]
+  explorer_tx = "https://litecoinspace.org/tx/{txid}"
+  explorer_address = "https://litecoinspace.org/address/{address}"
+  esplora_url = "https://litecoinspace.org/api"
+
+  [network.litecoin.testnet]
+  explorer_tx = "https://litecoinspace.org/testnet/tx/{txid}"
+  explorer_address = "https://litecoinspace.org/testnet/address/{address}"
+  esplora_url = "https://litecoinspace.org/testnet/api"
+  confirmations = 1
+
+[network.ethereum]
+family = "evm"
+name = "Ethereum"
+native_symbol = "ETH"
+native_decimals = 18
+block_seconds = 12
+poll_seconds = 15
+confirmations = 12
+tx_type = "eip1559"
+log_range = 1000            # max blocks per eth_getLogs request
+gas_wallet_min = "0.005"    # admin dashboard warns below this (only token payouts/recoveries use it)
+# Token contracts watched at every deal address besides the configured coins,
+# so a payment in a look-alike token is flagged instead of ignored. Public RPC
+# endpoints refuse log queries that do not name the contracts.
+
+  [network.ethereum.mainnet]
+  chain_id = 1
+  watch_tokens = ["0xdAC17F958D2ee523a2206206994597C13D831ec7",   # USDT
+                  "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"]   # USDC
+  rpc_urls = ["https://ethereum-rpc.publicnode.com", "https://eth.llamarpc.com", "https://1rpc.io/eth"]
+  explorer_tx = "https://etherscan.io/tx/{txid}"
+  explorer_address = "https://etherscan.io/address/{address}"
+  explorer_token = "https://etherscan.io/token/{contract}"
+
+  [network.ethereum.testnet]          # Sepolia
+  name = "Ethereum Sepolia"
+  chain_id = 11155111
+  rpc_urls = ["https://ethereum-sepolia-rpc.publicnode.com", "https://rpc.sepolia.org"]
+  explorer_tx = "https://sepolia.etherscan.io/tx/{txid}"
+  explorer_address = "https://sepolia.etherscan.io/address/{address}"
+  explorer_token = "https://sepolia.etherscan.io/token/{contract}"
+  confirmations = 3
+
+[network.polygon]
+family = "evm"
+name = "Polygon"
+native_symbol = "POL"
+native_decimals = 18
+block_seconds = 2
+poll_seconds = 10
+confirmations = 64
+tx_type = "eip1559"
+min_priority_gwei = 30      # Polygon rejects tips below ~25 gwei
+gas_wallet_min = "1"        # POL; one token payout top-up costs ~0.01 POL
+log_range = 2000
+
+  [network.polygon.mainnet]
+  chain_id = 137
+  watch_tokens = ["0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",   # USDC.e (bridged)
+                  "0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063"]   # DAI
+  rpc_urls = ["https://polygon-bor-rpc.publicnode.com", "https://polygon-rpc.com", "https://1rpc.io/matic"]
+  explorer_tx = "https://polygonscan.com/tx/{txid}"
+  explorer_address = "https://polygonscan.com/address/{address}"
+  explorer_token = "https://polygonscan.com/token/{contract}"
+
+  [network.polygon.testnet]           # Amoy
+  name = "Polygon Amoy"
+  chain_id = 80002
+  rpc_urls = ["https://polygon-amoy-bor-rpc.publicnode.com", "https://rpc-amoy.polygon.technology"]
+  explorer_tx = "https://amoy.polygonscan.com/tx/{txid}"
+  explorer_address = "https://amoy.polygonscan.com/address/{address}"
+  explorer_token = "https://amoy.polygonscan.com/token/{contract}"
+  confirmations = 5
+
+[network.bsc]
+family = "evm"
+name = "BNB Smart Chain"
+native_symbol = "BNB"
+native_decimals = 18
+block_seconds = 1
+poll_seconds = 10
+confirmations = 15
+tx_type = "legacy"          # gasPrice transactions; BSC's base fee is zero
+log_range = 2000
+gas_wallet_min = "0.01"     # BNB; one token payout top-up costs ~0.0002 BNB
+
+  [network.bsc.mainnet]
+  chain_id = 56
+  watch_tokens = ["0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56"]   # BUSD
+  rpc_urls = ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.bnbchain.org", "https://1rpc.io/bnb"]
+  # BSCTrace (NodeReal): its address page has a "BEP-20 Token Txns" tab
+  explorer_tx = "https://bsctrace.com/tx/{txid}"
+  explorer_address = "https://bsctrace.com/address/{address}"
+  explorer_token = "https://bsctrace.com/token/{contract}"
+
+  [network.bsc.testnet]
+  name = "BNB Smart Chain Testnet"
+  chain_id = 97
+  rpc_urls = ["https://bsc-testnet-rpc.publicnode.com", "https://data-seed-prebsc-1-s1.bnbchain.org:8545"]
+  explorer_tx = "https://testnet.bsctrace.com/tx/{txid}"
+  explorer_address = "https://testnet.bsctrace.com/address/{address}"
+  explorer_token = "https://testnet.bsctrace.com/token/{contract}"
+  confirmations = 3
+
+[network.solana]
+family = "solana"
+name = "Solana"
+native_symbol = "SOL"
+native_decimals = 9
+block_seconds = 0.4
+poll_seconds = 10
+confirmations = 32          # "finalized"; the counter shows 0-32
+
+  [network.solana.mainnet]
+  rpc_urls = ["https://api.mainnet-beta.solana.com"]
+  explorer_tx = "https://solscan.io/tx/{txid}"
+  explorer_address = "https://solscan.io/account/{address}"
+
+  [network.solana.testnet]            # devnet
+  name = "Solana Devnet"
+  rpc_urls = ["https://api.devnet.solana.com"]
+  explorer_tx = "https://solscan.io/tx/{txid}?cluster=devnet"
+  explorer_address = "https://solscan.io/account/{address}?cluster=devnet"
+
+# ------------------------------------------------------------------ assets --
+#
+# kind            native | token
+# decimals        on-chain decimals (exact integer maths everywhere)
+# invoice_decimals  invoices are rounded UP to this many decimals so the amount
+#                 is easy to type; the receiver never ends up short
+# coingecko       price id; stablecoins are invoiced at peg_usd, not the feed
+# network_fee     tokens only: flat fee (in the token) per payout, deducted from
+#                 the payout and sent to the fee address; it pays back the gas
+#                 wallet that tops up the deposit address
+# min_usd         smallest deal for this asset (network fees make tiny ones pointless)
+# order           position in the coin picker
+
+[asset.LTC]
+network = "litecoin"
+symbol = "LTC"
+name = "Litecoin"
+kind = "native"
+decimals = 8
+invoice_decimals = 8
+coingecko = "litecoin"
+order = 1
+
+[asset.ETH]
+network = "ethereum"
+symbol = "ETH"
+name = "Ether"
+kind = "native"
+decimals = 18
+invoice_decimals = 6
+coingecko = "ethereum"
+min_usd = 10
+order = 2
+
+[asset.SOL]
+network = "solana"
+symbol = "SOL"
+name = "Solana"
+kind = "native"
+decimals = 9
+invoice_decimals = 6
+coingecko = "solana"
+min_usd = 1                # a first payment below Solana's rent-exempt minimum (~0.00089 SOL) fails on chain
+order = 3
+
+[asset."USDT-POLYGON"]
+network = "polygon"
+symbol = "USDT"
+name = "Tether USD"
+kind = "token"
+decimals = 6
+invoice_decimals = 2
+coingecko = "tether"
+stable = true
+peg_usd = "1"
+network_fee = "0.10"
+min_usd = 1                # keeps the flat 0.10 network fee a small share of the deal
+order = 4
+
+  [asset."USDT-POLYGON".mainnet]
+  contract = "0xc2132D05D31c914a87C6611C10748AEb04B58e8F"   # on-chain symbol reads "USDT0" (Tether's upgrade)
+
+  [asset."USDT-POLYGON".testnet]
+  contract = ""             # Tether has no official Amoy token: disabled on testnet unless you set one
+
+[asset."USDC-POLYGON"]
+network = "polygon"
+symbol = "USDC"
+name = "USD Coin"
+kind = "token"
+decimals = 6
+invoice_decimals = 2
+coingecko = "usd-coin"
+stable = true
+peg_usd = "1"
+network_fee = "0.10"
+min_usd = 1                # keeps the flat 0.10 network fee a small share of the deal
+order = 5
+# Native Circle USDC only. Bridged USDC.e (0x2791Bca1...84174) also reports the
+# symbol "USDC"; sent here it is detected as a wrong token and flagged.
+
+  [asset."USDC-POLYGON".mainnet]
+  contract = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
+
+  [asset."USDC-POLYGON".testnet]
+  contract = "0x41E94Eb019C0762f9Bfcf9Fb1E58725BfB0e7582"   # Circle USDC on Amoy
+
+[asset."USDT-BSC"]
+network = "bsc"
+symbol = "USDT"
+name = "Tether USD"
+kind = "token"
+decimals = 18               # 18 on BSC, not 6
+invoice_decimals = 2
+coingecko = "tether"
+stable = true
+peg_usd = "1"
+network_fee = "0.10"
+min_usd = 1                # keeps the flat 0.10 network fee a small share of the deal
+order = 6
+
+  [asset."USDT-BSC".mainnet]
+  contract = "0x55d398326f99059fF775485246999027B3197955"
+
+  [asset."USDT-BSC".testnet]
+  contract = "0x337610d27c682E347C9cD60BD4b3b107C9d34dDd"
+
+[asset."USDC-BSC"]
+network = "bsc"
+symbol = "USDC"
+name = "USD Coin"
+kind = "token"
+decimals = 18               # 18 on BSC, not 6
+invoice_decimals = 2
+coingecko = "usd-coin"
+stable = true
+peg_usd = "1"
+network_fee = "0.10"
+min_usd = 1                # keeps the flat 0.10 network fee a small share of the deal
+order = 7
+
+  [asset."USDC-BSC".mainnet]
+  contract = "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d"
+
+  [asset."USDC-BSC".testnet]
+  contract = "0x64544969ed7EBf5f083679233325356EbE738930"

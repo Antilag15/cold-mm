@@ -1,0 +1,19 @@
+# Never send secrets or data into the build context.
+.env
+.env.*
+!.env.example
+secrets/
+data/
+*.sqlite3*
+
+.git/
+.venv/
+.claude/
+.pytest_cache/
+__pycache__/
+*.pyc
+tests/
+deploy/
+Dockerfile
+docker-compose*.yml
+*.md

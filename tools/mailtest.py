@@ -19,7 +19,7 @@ from email.utils import formataddr, parseaddr
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.config import Config                          # noqa: E402
-from app.mailer import login_code_email                # noqa: E402
+from app.services.mailer import login_code_email       # noqa: E402
 
 
 def fail(message: str, hint: str = "") -> None:

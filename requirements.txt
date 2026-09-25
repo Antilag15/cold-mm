@@ -1,13 +1,17 @@
-# Runtime (needed to run the site)
-flask>=3.0
-requests>=2.31
-coincurve>=20.0
-qrcode>=7.4
-# Image re-encoding for chat evidence and profile photos (app/uploads.py)
-pillow>=10.0
-
-# Helper for tools/newwallet.py (generating your BIP39 escrow phrase)
-mnemonic>=0.20
-
-# Production WSGI server - uncomment when you deploy behind nginx/Caddy
-# waitress>=3.0
+# Runtime. Pinned so a rebuild installs exactly what was tested.
+flask==3.1.3
+waitress==3.0.2
+requests==2.34.2
+# secp256k1 keys and signatures (Litecoin, and every EVM chain)
+coincurve==21.0.0
+# EVM transaction signing (RLP, EIP-155/1559). Chain access itself is plain JSON-RPC.
+eth-account==0.14.0
+# Solana keys and transactions (ed25519, message serialisation)
+solders==0.29.0
+# Encrypted seeds at rest (AES-GCM + scrypt)
+cryptography==50.0.1
+# BIP39 wordlist: checksum validation of configured phrases, tools/newwallet.py
+mnemonic==0.21
+# Payment QR codes, and re-encoding uploaded images
+qrcode==8.2
+pillow==12.3.0

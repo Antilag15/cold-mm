@@ -1,385 +1,251 @@
-"""Direct control of the escrow wallet, without the web app.
+"""Direct control of the escrow wallets, without the web app.
 
-The admin panel can already force a release or a refund. This is the layer
-underneath it, for when the site is down, a deal is stuck, or you simply want
-to move coins yourself:
+The admin panel can force a release or refund and recover stray funds. This
+is the layer underneath it, for when the site is down, a deal is stuck, or
+you want to move coins yourself. It reads the same .env and database as the
+site, so it derives exactly the same addresses.
 
-    python tools/wallet_tool.py preflight            # is this safe to take money?
-    python tools/wallet_tool.py info                 # wallet identity + xpub
-    python tools/wallet_tool.py deals                # every deal address + on-chain balance
-    python tools/wallet_tool.py key AMM-3-XXXX       # that deal's address + private key (WIF)
-    python tools/wallet_tool.py sweep AMM-3-XXXX <destination>       # dry run
-    python tools/wallet_tool.py sweep AMM-3-XXXX <destination> --yes # sign + broadcast
+    python tools/wallet_tool.py preflight              # safe to take real money?
+    python tools/wallet_tool.py info                   # paths, xpub, gas wallet
+    python tools/wallet_tool.py deals [--balances]     # every deal address (+ on chain)
+    python tools/wallet_tool.py key CMM-3-XXXX         # that deal's private key
+    python tools/wallet_tool.py sweep CMM-3-XXXX <to>  # dry run: what would be sent
+    python tools/wallet_tool.py sweep CMM-3-XXXX <to> --yes            # sign + broadcast
+    python tools/wallet_tool.py sweep CMM-3-XXXX <to> --asset USDT-BSC --yes
+                                              # a coin sent on the wrong EVM network
+    python tools/wallet_tool.py sweep CMM-3-XXXX <to> --token 0x2791... --yes
+                                              # a wrong token (EVM)
 
-Reads the same .env as the site, so it always derives the same addresses.
+`sweep` stops the deal from being paid twice only if the site is also not
+paying it: check the admin panel first, and mark the deal closed afterwards.
 """
 from __future__ import annotations
 
 import argparse
 import os
-import sqlite3
 import sys
 import time
+from decimal import Decimal
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.config import Config                                    # noqa: E402
-from app.ltc.chain import ChainError, build_provider             # noqa: E402
-from app.ltc.tx import (TxError, create_sweep_transaction, to_ltc,  # noqa: E402
-                        validate_address)
-from app.wallet import Wallet, WalletError                       # noqa: E402
 
-
-def open_db(config):
+def boot():
+    from app import db, log, runtime
+    from app.chains.registry import Chains
+    from app.config import Config
+    config = Config()
+    log.setup("pretty", "WARNING", "auto")
     if not os.path.exists(config.db_path):
         sys.exit(f"No database at {config.db_path} - has the site run yet?")
-    conn = sqlite3.connect(config.db_path)
-    conn.row_factory = sqlite3.Row
-    return conn
+    db.init(config.db_path)
+    chains = Chains(config)
+    runtime.init(config, chains, None)
+    return config, chains
 
 
-def find_deal(conn, config, code: str):
-    # Case-insensitive, like the site: DEAL_PREFIX may be mixed case.
-    row = conn.execute("SELECT * FROM deals WHERE code = ? COLLATE NOCASE",
-                       (code.strip(),)).fetchone()
-    if row is None:
-        sys.exit(f"No deal with code {code!r} in {config.db_path}")
-    if row["deposit_index"] is None:
-        sys.exit(f"{row['code']} never issued an invoice, so it has no address.")
-    return row
+def deal_row(code: str):
+    from app import models
+    try:
+        deal = models.deal_by_code(code)
+    except Exception:
+        sys.exit(f"No deal {code!r}")
+    if deal["deposit_index"] is None:
+        sys.exit(f"{deal['code']} never issued an invoice, so it has no address.")
+    return deal
 
 
-def cmd_info(config, wallet, args):
+def verified_adapter(chains, deal, asset_id: str | None = None):
+    adapter = chains.adapter(asset_id or deal["asset"], allow_disabled=True)
+    derived = adapter.derive_address(deal["deposit_index"])
+    if derived.lower() != deal["deposit_address"].lower():
+        sys.exit(f"STOP: the configured seed derives {derived} at index {deal['deposit_index']},\n"
+                 f"but the deal's address is {deal['deposit_address']}. Wrong seed in .env?")
+    return adapter
+
+
+# ---------------------------------------------------------------- commands --
+def cmd_preflight(config, chains, args) -> int:
+    from app.services import pricing
+    failures = 0
+
+    def report(ok: bool, text: str):
+        nonlocal failures
+        failures += 0 if ok else 1
+        print(f"  {'ok  ' if ok else 'FAIL'}  {text}")
+
     print()
-    print(f"  network        : {wallet.network.name}")
-    print(f"  provider       : {config.CHAIN_PROVIDER}")
-    print(f"  derivation     : {wallet.account_path}/0/<index>")
-    print(f"  account xpub   : {wallet.account_xpub()}")
-    source = ("WALLET_MNEMONIC" if config.WALLET_MNEMONIC else
-              "WALLET_SEED_HEX" if config.WALLET_SEED_HEX else
-              "throwaway dev seed (data/dev_seed.hex)")
-    print(f"  seed source    : {source}")
-
-    conn = open_db(config)
-    row = conn.execute("SELECT value FROM counters WHERE name = 'deposit_index'").fetchone()
-    used = (row["value"] + 1) if row else 0
-    print(f"  addresses used : {used}")
-    print("\n  Import that account xpub (watch-only) or the mnemonic itself into")
-    print(f"  Electrum-LTC with derivation path {wallet.account_path} to see and")
-    print("  spend every deal address from a normal wallet.\n")
-
-
-def cmd_preflight(config, wallet, args):
-    """Check everything that must be true before real money is accepted."""
-    import requests
-    from app.ltc import rates
-
-    results = []
-
-    def record(level, label, detail=""):
-        results.append((level, label, detail))
-        mark = {"ok": "  ok  ", "warn": " warn ", "fail": " FAIL "}[level]
-        print(f"[{mark}] {label}" + (f"\n            {detail}" if detail else ""))
-
-    print("\nPreflight\n" + "-" * 68)
-
-    # --- wallet ------------------------------------------------------------
-    if config.WALLET_MNEMONIC:
-        words = len(config.WALLET_MNEMONIC.split())
-        record("ok", f"Wallet seed: WALLET_MNEMONIC ({words} words)")
-    elif config.WALLET_SEED_HEX:
-        record("ok", "Wallet seed: WALLET_SEED_HEX")
-    else:
-        record("fail", "No wallet configured",
-               "Deposits would go to a throwaway dev seed. Run "
-               "tools/newwallet.py and set WALLET_MNEMONIC in .env.")
-
-    address = wallet.address(0)
-    record("ok", f"First deposit address derives: {address}",
-           f"path {wallet.path(0)} on {wallet.network.name}")
-
-    # --- chain provider ----------------------------------------------------
-    if config.CHAIN_PROVIDER == "mock":
-        record("fail", "CHAIN_PROVIDER=mock",
-               "The simulator does not watch the real blockchain. Set "
-               "CHAIN_PROVIDER=blockcypher (or blockchair) to accept payments.")
-    else:
-        record("ok", f"Chain provider: {config.CHAIN_PROVIDER}")
-        try:
-            provider = build_provider(config)
-            info = provider.get_address(address)
-            record("ok", "Chain provider reachable",
-                   f"{address} -> {to_ltc(info['balance'])} LTC, "
-                   f"{len(info['utxos'])} utxo(s)")
-        except ChainError as exc:
-            record("fail", "Chain provider unreachable", str(exc))
-
-    # --- blockcypher token -------------------------------------------------
-    if config.CHAIN_PROVIDER == "blockcypher":
-        if not config.BLOCKCYPHER_TOKEN:
-            record("warn", "No BLOCKCYPHER_TOKEN",
-                   "The tokenless tier allows ~100 requests/hour, which is "
-                   "only a dozen or so scans; get a free token.")
-        else:
-            try:
-                resp = requests.get(
-                    f"https://api.blockcypher.com/v1/tokens/{config.BLOCKCYPHER_TOKEN}",
-                    timeout=20)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    hourly = data.get("limits", {}).get("api/hour", 0)
-                    record("ok", "BlockCypher token valid",
-                           f"limit {hourly or '?'}/hour, "
-                           f"{data.get('hits', {}).get('api/hour', 0)} used this hour")
-
-                    # Nothing polls on a timer: the budget is spent by
-                    # people pressing Check for payments, one window at a time.
-                    looks = max(config.SCAN_WINDOW_SECONDS
-                                // max(config.SCAN_POLL_SECONDS, 1), 1)
-                    cap = config.SCAN_MAX_PER_HOUR
-                    budget = (f"{looks} lookups per press "
-                              f"({config.SCAN_WINDOW_SECONDS}s window, one every "
-                              f"{config.SCAN_POLL_SECONDS}s)")
-                    if not cap:
-                        record("warn", "Scans are uncapped",
-                               f"{budget}, and SCAN_MAX_PER_HOUR=0 means nothing "
-                               f"stops the {hourly or '?'}/hour limit being used "
-                               f"up. A cap of {max((hourly or 100) // looks, 1)} "
-                               f"would fit.")
-                    elif hourly and looks * cap > hourly:
-                        record("warn", "A busy deal could exhaust the API limit",
-                               f"{budget} and SCAN_MAX_PER_HOUR={cap} allow "
-                               f"{looks * cap}/hour against a {hourly}/hour "
-                               f"limit. Lower the cap to {max(hourly // looks, 1)} "
-                               f"or raise SCAN_POLL_SECONDS.")
-                    else:
-                        record("ok", f"Scan budget: {budget}",
-                               f"at most {looks * cap}/hour for one deal "
-                               f"(SCAN_MAX_PER_HOUR={cap}) against a "
-                               f"{hourly or '?'}/hour limit")
-                else:
-                    record("fail", "BlockCypher token rejected",
-                           f"HTTP {resp.status_code}: {resp.text[:120]}")
-            except requests.RequestException as exc:
-                record("warn", "Could not verify the token", str(exc))
-
-    # --- pricing -----------------------------------------------------------
-    price = rates.get_price(config.LTC_PRICE_FALLBACK)
-    if price["price"]:
-        record("ok", f"LTC price feed: ${price['price']:,.2f} from {price['source']}")
-    else:
-        record("fail", "No LTC price available",
-               "Invoices cannot be issued without a USD->LTC rate.")
-
-    # --- money settings ----------------------------------------------------
-    if config.REQUIRED_CONFIRMATIONS < 1:
-        record("fail", "REQUIRED_CONFIRMATIONS is 0",
-               "Unconfirmed payments can be reversed. Use 1-3.")
-    else:
-        record("ok", f"Confirmations required: {config.REQUIRED_CONFIRMATIONS}")
-
-    if config.PLATFORM_FEE_PERCENT > 0:
-        if config.PLATFORM_FEE_ADDRESS:
-            try:
-                kind = validate_address(config.PLATFORM_FEE_ADDRESS, wallet.network)
-                record("ok", f"Service fee {config.PLATFORM_FEE_PERCENT}% -> "
-                             f"{config.PLATFORM_FEE_ADDRESS} [{kind['type']}]")
-            except TxError as exc:
-                record("fail", "PLATFORM_FEE_ADDRESS is not valid", str(exc))
-        else:
-            record("warn", "PLATFORM_FEE_PERCENT set without PLATFORM_FEE_ADDRESS",
-                   "The fee will be skipped.")
-
-    # --- site --------------------------------------------------------------
-    if not config.MAIL_CONFIGURED:
-        record("fail", "No SMTP configured",
-               "Sign-in codes only print to the console, so nobody else can "
-               "sign in. Set SMTP_* in .env, then check it with "
-               "tools/mailtest.py.")
-    else:
-        record("ok", f"SMTP: {config.SMTP_HOST}:{config.SMTP_PORT}")
-
-    if not config.BASE_URL.startswith("https://"):
-        record("warn", f"BASE_URL is {config.BASE_URL}",
-               "Use https in production so the session cookie is marked Secure.")
-    else:
-        record("ok", f"BASE_URL: {config.BASE_URL}")
-
-    if not config.ADMIN_EMAILS:
-        record("warn", "No ADMIN_EMAILS", "Nobody can moderate disputes.")
-    else:
-        record("ok", f"Moderators: {', '.join(config.ADMIN_EMAILS)}")
-
-    fails = sum(1 for level, _, _ in results if level == "fail")
-    warns = sum(1 for level, _, _ in results if level == "warn")
-    print("-" * 68)
-    if fails:
-        print(f"\n  {fails} blocker(s), {warns} warning(s) - NOT ready for real money.\n")
-        sys.exit(1)
-    print(f"\n  Ready. {warns} warning(s).")
-    print("  Do one small real deal end to end before opening it to anyone else.\n")
-
-
-def cmd_deals(config, wallet, args):
-    conn = open_db(config)
-    rows = conn.execute(
-        "SELECT * FROM deals WHERE deposit_index IS NOT NULL ORDER BY deposit_index"
-    ).fetchall()
-    if not rows:
-        print("\n  No deal has issued an invoice yet.\n")
-        return
-
-    provider = build_provider(config) if args.balances else None
-    print(f"\n  {'DEAL':<22}{'IDX':>4}  {'STATUS':<16}{'ADDRESS':<36}", end="")
-    print("BALANCE" if provider else "")
-    print("  " + "-" * (78 if provider else 78))
-    total = 0
-    for row in rows:
-        address = wallet.address(row["deposit_index"])
-        if address != row["deposit_address"]:
-            print(f"  !! {row['code']}: derived {address} but the database says "
-                  f"{row['deposit_address']} - wrong seed in .env?")
+    problems, warnings = config.problems()
+    report(not config.MOCK_CHAINS, "real chains (MOCK_CHAINS=false)")
+    report(config.NETWORK == "mainnet" or args.testnet_ok, f"network {config.NETWORK}")
+    report(config.MAIL_CONFIGURED, "SMTP configured")
+    report(config.SECURE_COOKIES, f"https BASE_URL ({config.BASE_URL})")
+    for problem in problems:
+        report(False, problem)
+    for asset in config.ASSETS.values():
+        if not asset.enabled:
+            print(f"  --    {asset.id} disabled: {asset.disabled_reason}")
             continue
-        balance = ""
-        if provider:
+        adapter = chains.adapter(asset.id)
+        issues = adapter.check_ready()
+        report(not issues, f"{asset.id} chain ready" + (f": {'; '.join(issues)}" if issues else ""))
+        quote = pricing.quote(asset.symbol)
+        report(bool(quote.price) and not quote.stale,
+               f"{asset.symbol} price {quote.price} from {quote.source}")
+    evm = [a for a in config.enabled_assets() if a.family == "evm" and a.is_token]
+    seen = set()
+    for asset in evm:
+        if asset.network.id in seen:
+            continue
+        seen.add(asset.network.id)
+        adapter = chains.adapter(asset.id)
+        balance = adapter.native_balance(adapter.gas_wallet)
+        minimum = max(asset.network.gas_wallet_min_units, 1)
+        from app.domain.amounts import format_units
+        native = lambda units: format_units(units, asset.network.native_decimals)  # noqa: E731
+        report(balance >= minimum, f"gas wallet on {asset.network.name}: {native(balance)} "
+                                   f"{asset.network.native_symbol} (minimum {native(minimum)})"
+                                   f"  {adapter.gas_wallet}")
+    for warning in warnings:
+        print(f"  warn  {warning}")
+    print(f"\n  {'READY' if not failures else f'{failures} problem(s) - not ready for real money'}\n")
+    return 1 if failures else 0
+
+
+def cmd_info(config, chains, args) -> int:
+    print(f"\n  network  {config.NETWORK}{'  (MOCK CHAINS)' if config.MOCK_CHAINS else ''}")
+    done = set()
+    for asset in config.ASSETS.values():
+        if asset.family in done or not config.has_wallet(asset.family):
+            continue
+        done.add(asset.family)
+        adapter = chains.adapter(asset.id, allow_disabled=True)
+        print(f"\n  {asset.family}")
+        print(f"    derivation   {adapter.derivation_path(0)}  (deal index 0; one index per deal)")
+        print(f"    first addr   {adapter.derive_address(0)}")
+        if hasattr(adapter, "xpub"):
+            print(f"    xpub         {adapter.xpub()}")
+        if hasattr(adapter, "gas_wallet"):
+            print(f"    gas wallet   {adapter.gas_wallet}")
+    print()
+    return 0
+
+
+def cmd_deals(config, chains, args) -> int:
+    from app import db
+    from app.domain.amounts import format_units
+    rows = db.query("SELECT * FROM deals WHERE deposit_index IS NOT NULL "
+                    "ORDER BY deposit_family, deposit_index")
+    print()
+    for row in rows:
+        asset = config.asset(row["asset"])
+        line = (f"  {row['code']:24} {row['asset']:13} {row['status']:16} "
+                f"{row['deposit_family']}/{row['deposit_index']:<5} {row['deposit_address']}")
+        if args.balances and asset:
             try:
-                info = provider.get_address(address)
-                total += info["balance"]
-                balance = f"{to_ltc(info['balance'])} LTC" if info["balance"] else "-"
-            except ChainError as exc:
-                balance = f"({exc})"
-        print(f"  {row['code']:<22}{row['deposit_index']:>4}  {row['status']:<16}"
-              f"{address:<36}{balance}")
-    if provider:
-        print(f"\n  total held on-chain: {to_ltc(total)} LTC\n")
-    else:
-        print("\n  (add --balances to query the chain for each address)\n")
+                bal = chains.adapter(asset.id, allow_disabled=True).get_balance(row["deposit_address"])
+                line += f"  {format_units(bal.total, asset.decimals)} {asset.symbol}"
+            except Exception as exc:
+                line += f"  (lookup failed: {str(exc)[:40]})"
+            time.sleep(0.2)
+        print(line)
+    print(f"\n  {len(rows)} address(es)\n")
+    return 0
 
 
-def cmd_key(config, wallet, args):
-    conn = open_db(config)
-    row = find_deal(conn, config, args.code)
-    index = row["deposit_index"]
-    node = wallet.node(index)
-    print()
-    print(f"  deal        : {row['code']}  ({row['status']})")
-    print(f"  path        : {wallet.path(index)}")
-    print(f"  address     : {node.address(wallet.network)}")
-    print(f"  expected    : {row['deposit_address']}")
-    if node.address(wallet.network) != row["deposit_address"]:
-        sys.exit("\n  MISMATCH - the .env seed does not match this database.\n")
-    if args.private:
-        print(f"  private key : {node.wif(wallet.network)}")
-        print("\n  Anyone with that key can spend this deal's funds. Import it into")
-        print("  Electrum-LTC (Sweep) only on a machine you trust, then delete it.")
-    else:
-        print("\n  Re-run with --private to also print the private key (WIF).")
-    print()
+def cmd_key(config, chains, args) -> int:
+    deal = deal_row(args.code)
+    adapter = verified_adapter(chains, deal)
+    print(f"\n  {deal['code']}  {deal['asset']}  {deal['deposit_address']}")
+    print(f"  path {adapter.derivation_path(deal['deposit_index'])}")
+    typed = input("  Type the deal code again to reveal its private key: ").strip()
+    if typed.lower() != deal["code"].lower():
+        sys.exit("  not revealed")
+    print(f"\n  private key: {adapter.export_key(deal['deposit_index'])}\n")
+    print("  Anyone with this key can move the funds. Clear your terminal history.\n")
+    return 0
 
 
-def cmd_sweep(config, wallet, args):
-    conn = open_db(config)
-    row = find_deal(conn, config, args.code)
-    index = row["deposit_index"]
-    address = wallet.address(index)
-    if address != row["deposit_address"]:
-        sys.exit("Derived address does not match the database - wrong seed in .env.")
-
-    try:
-        destination = validate_address(args.destination, wallet.network)
-    except TxError as exc:
-        sys.exit(f"Destination rejected: {exc}")
-
-    provider = build_provider(config)
-    try:
-        info = provider.get_address(address)
-    except ChainError as exc:
-        sys.exit(f"Could not read {address} from the chain: {exc}")
-    if not info["utxos"]:
-        sys.exit(f"Nothing to sweep: {address} holds no unspent outputs.")
-
-    try:
-        signed = create_sweep_transaction(
-            utxos=info["utxos"], privkey_hex=wallet.private_key_hex(index),
-            destination=destination["address"], network=wallet.network,
-            fee_rate=args.fee_rate or config.FEE_RATE)
-    except TxError as exc:
-        sys.exit(f"Could not build the transaction: {exc}")
-
-    print()
-    print(f"  deal        : {row['code']}  ({row['status']})")
-    print(f"  from        : {address}   ({wallet.path(index)})")
-    print(f"  to          : {destination['address']}  [{destination['type']}]")
-    print(f"  inputs      : {signed['inputs']} utxo(s), "
-          f"{to_ltc(sum(u.value for u in info['utxos']))} LTC")
-    print(f"  network fee : {to_ltc(signed['fee'])} LTC "
-          f"({args.fee_rate or config.FEE_RATE} litoshi/vB, {signed['vsize']} bytes)")
-    print(f"  payout      : {to_ltc(signed['sent'])} LTC")
-    print(f"  txid        : {signed['txid']}")
-
+def cmd_sweep(config, chains, args) -> int:
+    from app.chains.base import PayoutJobView, PayoutTxView
+    from app.domain.amounts import format_units
+    from app.domain.fees import PayoutSpec
+    deal = deal_row(args.code)
+    adapter = verified_adapter(chains, deal, args.asset)
+    check = adapter.validate_address(args.destination)
+    if not check.ok:
+        sys.exit(f"  destination refused: {check.message}")
+    asset = adapter.asset
+    spec = PayoutSpec(kind="recovery", recipient=check.address, invoice_units=0,
+                      fee_percent=Decimal(0), fee_address="", network_fee_units=0,
+                      is_token=asset.is_token or bool(args.token), dust_units=adapter.dust_units(),
+                      token_contract=(args.token or "").lower())
+    view = PayoutJobView(id=0, kind="recovery", from_index=deal["deposit_index"],
+                         from_address=deal["deposit_address"], spec=spec, txs=[])
+    balance = adapter.get_balance(deal["deposit_address"])
+    print(f"\n  {deal['code']} on {asset.network.name}: "
+          f"{format_units(balance.total, asset.decimals)} {asset.symbol} "
+          f"({format_units(balance.confirmed, asset.decimals)} confirmed)")
     if not args.yes:
-        print("\n  Dry run. Nothing was broadcast. Re-run with --yes to send it.\n")
-        print(f"  raw transaction:\n  {signed['raw_hex']}\n")
-        return
+        planned = adapter.next_payout_txs(view)
+        for tx in planned or []:
+            print(f"  would send ({tx.purpose}): {tx.meta.get('amounts') or tx.meta}")
+            print(f"    txid {tx.txid}")
+        print("\n  dry run - nothing broadcast. Add --yes to send.\n")
+        return 0
+    settle = adapter.settle_confirmations()
+    while True:
+        planned = adapter.next_payout_txs(view)
+        if planned is None:
+            break
+        if not planned:
+            print("  waiting for funds to confirm...")
+            time.sleep(15)
+            continue
+        for tx in planned:
+            stored = PayoutTxView(seq=len(view.txs), purpose=tx.purpose, txid=tx.txid, raw=tx.raw,
+                                  status="signed", confirmations=0, nonce=tx.nonce, meta=tx.meta,
+                                  created_at=time.time())
+            view.txs.append(stored)
+            print(f"  {tx.purpose}: broadcast {adapter.broadcast(stored)}")
+            print(f"    {adapter.tx_url(tx.txid)}")
+            while True:
+                status = adapter.tx_status(stored)
+                if status.state == "failed":
+                    sys.exit(f"  FAILED on chain: {status.error}")
+                if status.state == "dropped":
+                    stored.status = "dropped"
+                    break
+                if (status.state == "confirmed" and status.confirmations >= settle) or \
+                        (settle == 0 and status.state == "pending"):
+                    stored.status = "confirmed"
+                    break
+                time.sleep(4)
+    print("\n  swept. Record it on the deal in the admin panel (note + archive/restore as needed).\n")
+    return 0
 
-    try:
-        txid = provider.broadcast(signed["raw_hex"]) or signed["txid"]
-    except ChainError as exc:
-        print(f"\n  BROADCAST FAILED: {exc}")
-        print("  Nothing was changed. The raw transaction, to broadcast elsewhere:")
-        sys.exit(f"  {signed['raw_hex']}\n")
-    print(f"\n  BROADCAST {txid}")
-    print(f"  {provider.tx_url(txid)}")
 
-    if args.mark_closed:
-        status = "completed" if row["action"] == "release" else "refunded"
-        now = time.time()
-        conn.execute(
-            "UPDATE deals SET status = ?, payout_txid = ?, payout_address = ?,"
-            " payout_litoshi = ?, network_fee = ?, closed_at = ?, updated_at = ?"
-            " WHERE id = ?",
-            (status, txid, destination["address"], signed["sent"], signed["fee"],
-             now, now, row["id"]))
-        conn.commit()
-        print(f"  database updated: {row['code']} marked {status}")
-    else:
-        print("  (the deal row was NOT changed - add --mark-closed to update it)")
-    print()
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-
-    sub.add_parser("info", help="wallet identity, derivation path and xpub")
-    sub.add_parser("preflight", help="check the setup before accepting real money")
-
-    p_deals = sub.add_parser("deals", help="every deal address")
-    p_deals.add_argument("--balances", action="store_true",
-                         help="query the chain for each address (slower)")
-
-    p_key = sub.add_parser("key", help="one deal's address and private key")
-    p_key.add_argument("code")
-    p_key.add_argument("--private", action="store_true", help="also print the WIF")
-
-    p_sweep = sub.add_parser("sweep", help="move a deal's funds yourself")
-    p_sweep.add_argument("code")
-    p_sweep.add_argument("destination")
-    p_sweep.add_argument("--yes", action="store_true", help="actually broadcast")
-    p_sweep.add_argument("--fee-rate", type=int, default=0, help="litoshi per vByte")
-    p_sweep.add_argument("--mark-closed", action="store_true",
-                         help="also mark the deal settled in the database")
-
+    pre = sub.add_parser("preflight")
+    pre.add_argument("--testnet-ok", action="store_true")
+    sub.add_parser("info")
+    deals = sub.add_parser("deals")
+    deals.add_argument("--balances", action="store_true")
+    key = sub.add_parser("key")
+    key.add_argument("code")
+    sweep = sub.add_parser("sweep")
+    sweep.add_argument("code")
+    sweep.add_argument("destination")
+    sweep.add_argument("--asset", default=None, help="another EVM network's asset, e.g. USDT-BSC")
+    sweep.add_argument("--token", default="", help="an ERC-20 contract to move instead")
+    sweep.add_argument("--yes", action="store_true")
     args = parser.parse_args()
-    config = Config()
-    try:
-        wallet = Wallet(config)
-    except WalletError as exc:
-        sys.exit(f"Wallet: {exc}")
-    {"info": cmd_info, "preflight": cmd_preflight, "deals": cmd_deals,
-     "key": cmd_key, "sweep": cmd_sweep}[args.command](config, wallet, args)
+    config, chains = boot()
+    return {"preflight": cmd_preflight, "info": cmd_info, "deals": cmd_deals, "key": cmd_key,
+            "sweep": cmd_sweep}[args.command](config, chains, args)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

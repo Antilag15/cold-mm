@@ -1,618 +1,433 @@
-# Cold MM — automated Litecoin escrow
+# Cold MM — automated multi-coin crypto escrow
 
-A working escrow ("auto middleman") website: users sign in with an email code,
-open a deal room, agree roles / terms / amount, and the site issues a fresh
-Litecoin address per deal, watches the chain for the deposit, and builds, signs
-and broadcasts the payout when the sender releases.
+Two traders agree a deal; the buyer pays into an address made for that deal
+alone; the seller delivers; the buyer releases and the seller is paid out —
+automatically, on-chain, with a human moderator only when something goes wrong.
 
-```
-   sign in  ->  open ticket  ->  roles  ->  terms  ->  amount
-            ->  invoice + deposit address  ->  confirmations
-            ->  deliver  ->  release  ->  payout address  ->  on-chain payout
-```
+| Coin | Network | Notes |
+|---|---|---|
+| LTC | Litecoin | native, BIP44 HD wallet; pays out to L…, M… and ltc1… addresses |
+| ETH | Ethereum | native |
+| SOL | Solana | native |
+| USDT, USDC | Polygon (ERC-20) | 6 decimals; native USDC only (USDC.e is flagged as a wrong token) |
+| USDT, USDC | BNB Smart Chain (BEP-20) | 18 decimals |
 
-Everything is server-rendered Flask + vanilla JS. No Node, no build step.
+Custodial by design: the operator's HD wallets hold funds during a deal. Read
+[AUDIT.md](AUDIT.md) for the security review and [CHANGELOG.md](CHANGELOG.md)
+for everything that changed in the rebuild.
 
 ---
 
-## Quick start
+## Contents
+
+1. [How it works](#how-it-works)
+2. [How payment scanning works, and what it costs in API calls](#payment-scanning-and-api-calls)
+3. [Run it locally in five minutes](#run-it-locally)
+4. [Configuration](#configuration)
+5. [Tests, testnets and proving it works](#tests-testnets-and-proving-it-works)
+6. [Deploy to a server (HTTPS)](#deploy-to-a-server)
+7. [Seeds: creating, storing, backing up, recovering](#seeds)
+8. [Setting up the EVM and Solana wallets](#setting-up-the-evm-and-solana-wallets)
+9. [Gas for token payouts](#gas-for-token-payouts)
+10. [Adding a coin or a network](#adding-a-coin-or-a-network)
+11. [Operating it](#operating-it)
+12. [Project layout](#project-layout)
+
+---
+
+## How it works
+
+```
+Created → Awaiting payment → Payment detected (confirming n/N) → Funded → Released
+                                                       ↘ Refunded · Disputed · Cancelled · Expired
+```
+
+* **Setup** — the creator picks the coin and network and invites a partner
+  (@username reserves the seat). Both confirm roles, terms and the USD amount.
+* **Invoice** — the amount is converted at a live rate (stablecoins 1:1), with
+  exact integer maths, and a fresh deposit address is derived for this deal
+  (`m/44'/2'/…/0/n` LTC, `m/44'/60'/0'/0/n` EVM, `m/44'/501'/n'/0'` Solana).
+  The price quote is valid for `PAYMENT_WINDOW_MINUTES`.
+* **Watching** — a separate worker process polls every open address, counts
+  confirmations and handles underpayment (top up the same address),
+  overpayment (the buyer decides at release), wrong token / wrong network
+  (flagged, recoverable by a moderator), late payments and reorgs.
+* **Payout** — write-ahead: every transaction is signed and stored before it
+  is broadcast, so a crash or a double click can never pay twice. Token
+  payouts get gas from a separate gas wallet first.
+* **Disputes** — either trader can freeze the deal; a moderator reads the
+  transcript and evidence and releases, refunds or dismisses.
+
+The state machine is enforced server-side (`app/domain/states.py`); the
+browser only draws the buttons the server offers.
+
+## Payment scanning and API calls
+
+Nothing is scanned "in general": the worker only looks at the deposit
+addresses of deals that have an **open invoice**, a payment that is still
+**confirming**, or a **recently closed** deal that could still receive a late
+payment. Addresses of finished deals, and deals still being set up, cost
+nothing.
+
+Each visit to an address is scheduled, not continuous:
+
+| Deal state | How often | What one visit costs |
+|---|---|---|
+| Invoice open, nothing received | every `poll_seconds` for the first 10 minutes (LTC 60 s, ETH 15 s, Polygon/BSC/Solana 10 s), then half as often (max 2 min) | **1 request** — a single balance call. Every 6th visit is a full scan (transfer logs, wrong tokens, the other EVM networks) |
+| Payment seen, confirming | every `poll_seconds` until funded | a full scan (EVM ~3, Solana ~5, Litecoin 1) |
+| Funded, released, refunded | not watched | 0 |
+| Expired / cancelled (late-payment watch, `LATE_PAYMENT_WATCH_HOURS`, 72 h) | every 10 min for 2 h, every 30 min to 24 h, then hourly | 1 request, full scan every 6th |
+
+Roughly, per deal: an invoice left unpaid for 30 minutes costs about **180
+requests** on Polygon/BSC, **~110** on Ethereum, **~200** on Solana and **~20**
+on Litecoin; watching it for late payments for the following three days costs
+about **200** more. A paid deal adds a few dozen while its confirmations count.
+Several deals on the same network share one "latest block" lookup, and token
+decimals are verified once at start instead of every health check. Price feeds
+are one CoinGecko request per minute at most, and only while someone needs a
+price.
+
+Where the requests go:
+
+* **Litecoin** — `LTC_PROVIDERS=esplora,blockcypher,blockchair`. Esplora
+  (litecoinspace.org) is free, needs no key and has no quota, so it is the
+  **main provider** (also for old `.env` files that still name
+  `CHAIN_PROVIDER`). It is not unlimited in the sense of guaranteed: it is a
+  public service with a fair-use rate limit and occasional outages (its
+  address lookups returned Cloudflare 524 "origin timed out" for a while on
+  2026-09-25). When it does not answer, that check uses BlockCypher (free:
+  100 requests/hour), then Blockchair, and esplora sits out a cool-down (2 min,
+  doubling to 10 min while it stays down) so checks do not wait on it; the log
+  says when it stops and starts answering. For no outside limits at all, run
+  your own Litecoin Core + electrs and set `ESPLORA_URL_LITECOIN=`.
+* **Ethereum, Polygon, BSC, Solana** — the `RPC_URLS_<NETWORK>` you set, tried in
+  order. `config/assets.toml` ships free public endpoints (publicnode and
+  others), which work but are rate limited and have no SLA; for real use put a
+  free-tier key from Alchemy, Infura or QuickNode (EVM) and Helius or QuickNode
+  (Solana) first. At ~200 requests per invoice, a free plan covers thousands of
+  invoices a month.
+
+**Admin → Overview → System → API requests** shows the real count per provider
+for the last hour and since start, so you can compare it with your plan.
+Buyers who do not want to wait can press *Check now* in the deal room.
+
+## Run it locally
+
+Requirements: Python 3.12+ (3.13 recommended), Git.
+
+**Windows**: double-click **`start.bat`** (or run it from a terminal). It finds
+Python — the project's `.venv` once it exists, else the `py` launcher — and runs
+`start.py`. **Any OS**:
 
 ```bash
+git clone <your repo> coldmm && cd coldmm
 python start.py
 ```
 
-The first run creates `.venv`, installs `requirements.txt` and copies
-`.env.example` to `.env`; later runs just start the server. The manual
-equivalent:
+`start.py` creates `.venv`, installs `requirements.txt`, copies
+`.env.example` to `.env` and starts the app on <http://127.0.0.1:5000>.
+Out of the box `.env` has `MOCK_CHAINS=true`: every coin runs against a local
+simulated chain, **nothing real moves**, sign-in codes are shown on screen and
+each invoice gets a *Simulate payment* button. The watcher runs inside the web
+process in development.
+
+Manual equivalent:
 
 ```bash
 python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-copy .env.example .env
-.venv\Scripts\python run.py
+.venv/bin/pip install -r requirements.txt        # Windows: .venv\Scripts\pip
+cp .env.example .env
+.venv/bin/python run.py
 ```
 
-Open <http://127.0.0.1:5000>. With the defaults (`CHAIN_PROVIDER=mock`) nothing
-real moves: sign-in codes print to the console *and* appear on the page, and a
-**Simulate payment (dev)** button stands in for a real deposit, so you can walk a
-complete deal on your own machine in about a minute.
+Make yourself a moderator with `ADMIN_EMAILS=you@example.com` in `.env`, sign
+in with that address and open **Admin**.
 
-Open the deal in two browsers (or one normal + one private window) to play both
-sides.
+## Configuration
 
-### Restarting
+Everything is in `.env`; [`.env.example`](.env.example) documents every
+variable in eight sections. The ones that matter most:
 
-```powershell
-.\restart.ps1              # stop whatever is running, start in the background
-.\restart.ps1 -Foreground  # run in this window instead (Ctrl+C to stop)
-.\restart.ps1 -Stop        # just stop it
-.\restart.ps1 -Logs        # watch the log
+| Variable | Meaning |
+|---|---|
+| `APP_ENV` | `development` or `production` (production refuses to start with unsafe settings) |
+| `NETWORK` | `mainnet` or `testnet` — switches every coin at once (Litecoin testnet, Sepolia, Polygon Amoy, BSC testnet, Solana devnet) |
+| `MOCK_CHAINS` | `true` for simulated chains (development only) |
+| `LTC_MNEMONIC`, `EVM_MNEMONIC`, `SOLANA_MNEMONIC` | one BIP39 phrase per chain family (see [Seeds](#seeds)); each also accepts `_FILE` and `_ENCRYPTED` forms |
+| `LTC_FEE_ADDRESS`, `EVM_FEE_ADDRESS`, `SOLANA_FEE_ADDRESS` | where escrow fees go; no fee is charged on a family without one |
+| `PLATFORM_FEE_PERCENT`, `FEE_PERCENT_<ASSET>` | escrow fee, taken from the payout on release (refunds never pay it); editable live in Admin → Settings |
+| `RPC_URLS_ETHEREUM` / `_POLYGON` / `_BSC` / `_SOLANA` | JSON-RPC endpoints, comma-separated, tried in order. Use a provider key (Alchemy, Infura, QuickNode, Helius) for real use |
+| `BASE_URL` | the public `https://` URL — also turns on Secure cookies and HSTS |
+| `SECRET_KEY` | 32+ random characters in production |
+| `SMTP_*`, `MAIL_FROM` | sign-in codes are emailed (required in production) |
+| `ADMIN_EMAILS` | moderator accounts |
+| `TRUSTED_PROXIES` | `1` behind Caddy/nginx, else `0` |
+
+Coins, contracts, decimals, confirmation depths and explorers live in
+[`config/assets.toml`](config/assets.toml) (with testnet overrides per
+network); `.env` can override the common values (`CONFIRMATIONS_<NETWORK>`,
+`ASSET_<ID>_ENABLED=false`, `NETWORK_FEE_<ASSET>`, …).
+
+**Email**: Gmail with an App Password works for testing (`SMTP_HOST=smtp.gmail.com`,
+`SMTP_PORT=587`, `SMTP_TLS=true`, `MAIL_FROM` = the same Gmail address). For a
+real launch use a transactional provider on your own domain (Brevo, Resend,
+Mailgun, Postmark) with SPF and DKIM. Check it with
+`python tools/mailtest.py you@example.com`.
+
+## Tests, testnets and proving it works
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest                 # ~140 tests, a few seconds
+.venv/bin/python -m pytest -m live         # real testnet RPC checks (network needed)
 ```
 
-It kills any stray server first, which matters: two instances both service the
-same scan windows and burn twice the chain-API budget.
+The suite drives complete deals through the HTTP API against fake chain nodes
+that execute the real signed transactions: every coin, underpay + top-up,
+overpay, wrong token, wrong network recovery, reorgs, dropped transactions,
+empty gas wallet, disputes, admin actions, CSRF, rate limits, CSP.
 
-**Restart after** changing `.env` or any Python file. HTML templates, CSS and
-JS are picked up on a plain browser refresh (Ctrl+F5 if the old file is
-cached) — `TEMPLATES_AUTO_RELOAD` is on, otherwise Jinja would keep serving the
-compiled template until the process restarted.
+Then prove each coin on a **real testnet** before taking real money — the
+tool uses the same adapter code as the site, including gas top-ups:
 
----
+```bash
+# .env: NETWORK=testnet, MOCK_CHAINS=false, testnet seeds
+python tools/testnet_e2e.py SOL --airdrop
+python tools/testnet_e2e.py LTC --amount 0.01
+python tools/testnet_e2e.py ETH --amount 0.001            # Sepolia
+python tools/testnet_e2e.py USDC-POLYGON --amount 1       # Amoy; gas wallet needs POL
+python tools/testnet_e2e.py USDT-BSC --amount 1           # gas wallet needs tBNB
+python tools/wallet_tool.py preflight                     # the go-live check
+```
 
-## Going live with real Litecoin
+## Deploy to a server
 
-1. **Create a wallet you control.**
+One small Linux VPS (1 vCPU / 1–2 GB) is plenty. Serverless platforms cannot
+run this: it needs a long-running worker, persistent disk and long-lived
+event streams. Full step-by-step guide: [deploy/DEPLOY.md](deploy/DEPLOY.md).
 
-   ```bash
-   .venv\Scripts\python tools\newwallet.py
-   ```
+### Option A — Docker Compose (recommended)
 
-   Write the phrase down offline. It is the only way to recover escrowed funds,
-   and it restores in any BIP44 wallet at `m/44'/2'/0'`.
+```bash
+cp .env.example .env         # then set production values (below)
+export DOMAIN=escrow.example.com
+docker compose up -d --build
+docker compose logs -f worker
+```
 
-2. **Fill in `.env`:**
+Three containers from one image: `web` (site + API), `worker` (watcher +
+payouts) and `caddy` (HTTPS with automatic Let's Encrypt certificates). The
+SQLite database lives in the `data` volume shared by web and worker.
+**Why SQLite, not a database container?** A single escrow server has one
+writer at a time and modest volume; SQLite in WAL mode with the app's
+`BEGIN IMMEDIATE` deal locks is simpler to run, back up and restore than a
+database server, and there is nothing to expose. The data access layer is
+isolated in `app/db/` if you ever outgrow it.
 
-   ```ini
-   CHAIN_PROVIDER=blockcypher      # or blockchair
-   BLOCKCYPHER_TOKEN=...           # free token; the tokenless tier is heavily rate limited
-   WALLET_MNEMONIC=<your 24 words>
-   REQUIRED_CONFIRMATIONS=2
-   BASE_URL=https://your-domain
-   ADMIN_EMAILS=you@example.com
-   SMTP_HOST=smtp.yourprovider.com
-   SMTP_USER=...
-   SMTP_PASS=...
-   MAIL_FROM=Cold MM <no-reply@your-domain>
-   ```
+### Option B — systemd + Caddy on the host
 
-3. **Run behind a real server** — `run.py` uses Flask's development server.
+`deploy/coldmm-web.service`, `deploy/coldmm-worker.service`,
+`deploy/coldmm-backup.timer` and `deploy/Caddyfile` — see DEPLOY.md.
 
-   ```bash
-   .venv\Scripts\pip install waitress
-   .venv\Scripts\python -m waitress --host 0.0.0.0 --port 8000 --threads 32 run:app
-   ```
-
-   `--threads 32` matters: every open deal room holds one thread for its live
-   update stream, and waitress defaults to 4. Set `SSE_ENABLED=false` to fall
-   back to polling instead.
-
-   Put nginx/Caddy in front for TLS. `BASE_URL` starting with `https://`
-   automatically marks the session cookie Secure.
-
-   A ready Caddyfile, systemd unit and step-by-step walkthrough live in
-   [`deploy/`](deploy/DEPLOY.md). Note the constraint the unit file explains at
-   length: this app runs as **one process**. The scan worker is an in-process
-   thread, so a second worker services the same scan windows and doubles your
-   chain API spend.
-
-4. **Check the wiring before anyone pays you:**
-
-   ```bash
-   .venv\Scripts\python tools\wallet_tool.py preflight
-   ```
-
-   It refuses to pass while the mock provider is on, no wallet is configured,
-   the BlockCypher token is invalid, the price feed is down, or SMTP is missing
-   — and it prints the first address it derives so you can compare it against
-   the same phrase imported into Electrum-LTC.
-
-5. **Test with a tiny amount first** — one deal at $1, end to end, before
-   letting anyone else near it.
-
-> **You attach a seed, not an address.** The site must *sign* payouts, and an
-> address alone cannot sign anything. `WALLET_MNEMONIC` is the phrase every deal
-> address is derived from; there is no field to paste a single receiving
-> address, because a shared address would make deals indistinguishable on-chain.
-> The one place a plain address is used is `PLATFORM_FEE_ADDRESS`, where your
-> service fee is paid out — that can be your exchange or personal wallet.
-
-### Optional service fee
+### Production `.env` essentials
 
 ```ini
-PLATFORM_FEE_PERCENT=1.5
-PLATFORM_FEE_ADDRESS=Lxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+APP_ENV=production
+NETWORK=mainnet
+MOCK_CHAINS=false
+BASE_URL=https://escrow.example.com
+SECRET_KEY=<python -c "import secrets; print(secrets.token_hex(32))">
+TRUSTED_PROXIES=1
+ADMIN_EMAILS=you@example.com
+SMTP_HOST=… SMTP_USER=… SMTP_PASS=… MAIL_FROM=…
+LTC_MNEMONIC_FILE=/run/secrets/ltc_mnemonic      # or _ENCRYPTED, see Seeds
+EVM_MNEMONIC_FILE=/run/secrets/evm_mnemonic
+SOLANA_MNEMONIC_FILE=/run/secrets/solana_mnemonic
+RPC_URLS_ETHEREUM=https://…  RPC_URLS_POLYGON=https://…  RPC_URLS_BSC=https://…  RPC_URLS_SOLANA=https://…
+LTC_FEE_ADDRESS=…  EVM_FEE_ADDRESS=…  SOLANA_FEE_ADDRESS=…
+WALLET_EXPOSE_KEYS=false
 ```
 
-Charged on release only, as a second output on the payout transaction. It is
-dropped automatically if it would leave the receiver below the dust limit.
+With `APP_ENV=production` the app refuses to start without https, SMTP, a
+strong secret key or any enabled coin, and warns about everything else it
+considers risky. Production also sets: Secure `__Host-` session cookies, HSTS,
+a strict Content-Security-Policy (scripts only from the site plus one nonce'd
+block), `frame-ancestors 'none'`, same-origin CORS (no cross-origin API access
+at all), CSRF tokens plus Origin checks on every write, rate limits, debug off.
 
----
+Health: `GET /healthz` (database and worker heartbeat, 503 when either is
+wrong — point an uptime monitor at it); `GET /healthz?live=1` checks the web
+process only.
 
-## Look and feel
+## Seeds
 
-One design system in `web/static/css/app.css`: every colour is a token, so
-**light and dark themes** stay in step and no component hard-codes a colour.
+Each chain family has **one** BIP39 phrase; every deal address is derived from
+it, so the phrase *is* the money.
 
-The theme is **Cold storage**. An escrow asks strangers to trust it with money,
-so the design is calm and exact rather than loud: a near-black graphite ground
-(`#07090d`), solid surfaces held by hairline borders, and a single ice-blue
-accent. Type is **Geist**, with **Geist Mono** for every amount, address and
-deal code so they can be read and compared character by character. The one
-recurring motif is the *ledger* — a deal drawn as a column of settled steps —
-on the landing page and in the deal room's progress panel. Retune the theme by
-editing the token block at the top of `app.css`; nothing below it hard-codes a
-colour.
-
-* Dark is the canonical direction and bare `:root` renders it, so the page is
-  right before any script runs. Light uses the same tokens on a cool paper
-  ground. The toggle sits in the nav on every page. Your choice is remembered
-  in `localStorage`; with no choice stored the site follows your OS setting and
-  keeps following it until you pick a side.
-* `theme.js` loads in `<head>` before paint, so there is no flash of the wrong
-  theme on a reload.
-* **Icons** are one SVG sprite, `web/partials/icons.html`, inlined into every
-  page. Templates use `{{ icon("shield") }}` and scripts use `icon("shield")`
-  (common.js); both emit `<svg class="i"><use href="#i-shield"></use></svg>`,
-  so colour and size come from CSS. Add an icon by adding a `<symbol>`.
-* Surfaces are solid rather than blurred glass. Only the sticky nav and modal
-  backdrops blur, so the deal room — a page people keep open for an hour —
-  does not repaint every panel on each scroll.
-* The only decoration is CSS: a frost dot grid and a cold glow behind the hero
-  and the closing call to action. No images to load.
-* Motion is subtle and respects `prefers-reduced-motion`: scroll reveals and
-  counters on the landing page, new messages sliding into the deal room.
-* Every page works on a phone: the deals table turns into cards, and the deal
-  room keeps the transcript on screen with the next step and composer pinned
-  below it (the sidebar sits underneath, one tap away via **Details**).
-* No build step. No Node, no bundler, no `node_modules` — edit a file, refresh
-  the page. CSS and JS are served with an `?v=<mtime>` stamp, so a changed file
-  is picked up on the next load instead of sitting stale in a browser cache.
-
-### Profiles
-
-Each trader has a profile dialog with two tabs: **Profile** shows deals, volume,
-largest deal, sent versus received and a completion-rate meter (all counted from
-the deals themselves, not a cached column); **Settings** holds the profile photo,
-username and backup contacts. Photos are cropped to a square and re-encoded
-server-side, and traders without one get a generated initial tile.
-
-## Inviting your partner
-
-Every trader has a unique `@username` (generated from their email on first
-sign-in, changeable in the profile dialog). A deal can be opened to them three
-ways:
-
-* **By @username** — the seat is *reserved* for that account. Nobody else can
-  join, even with the link, and the deal appears on their dashboard marked
-  **invited**. This is the safe default: there is no window where a stranger who
-  saw the link can take the seat.
-* **By email** — for someone who has not signed up yet; they get a link and can
-  join with that address.
-* **By link or deal ID alone** — anyone signed in can take the open seat, so
-  only share it with the person you mean.
-
-Usernames are unique case-insensitively: they are stored lower case and the
-profile dialog refuses one that is taken.
-
-## Who decides what
-
-Each side controls the half of the deal they are exposed to, and confirms the
-other's:
-
-| Stage | Written by | Confirmed by |
-|---|---|---|
-| Terms of service | **Receiver** — they are delivering | Sender accepts, or asks for different terms |
-| Deal amount (USD) | **Sender** — they are paying it | Receiver confirms, or rejects it |
-| Release | **Sender**, after delivery | Final confirmation prompt |
-| Payout address | Whoever is being paid | Validated, then confirmed |
-
-The receiver never sees an amount box and the sender never sees the TOS editor,
-so neither can quietly set the other side's number. If the receiver skips custom
-terms, the site's default terms apply and the sender accepts those instead.
-
-## Taking control of the wallet
-
-Every deal gets its own address derived from your seed, so you can always move
-the coins yourself. Three levels of control, in increasing order of "the website
-is on fire":
-
-**1. In the site.** `/admin` → open the case → **Release to receiver** or
-**Refund the sender**. Leave the address blank to let the recipient submit
-their own, or type one to broadcast immediately.
-
-**2. In the admin panel — Wallet tab.** Every derived address with its index,
-derivation path, the deal it belongs to and an on-demand balance check. It
-flags any address the configured seed does **not** derive, which is how you
-catch a wrong `WALLET_MNEMONIC` before it costs you.
-
-Private keys are a separate switch. `WALLET_EXPOSE_KEYS=false` (the default)
-means the endpoint refuses outright and the panel shows addresses only. Turned
-on, keys are revealed one at a time behind a confirmation, hidden again after 60
-seconds, never returned by any list endpoint, never cached, and every reveal is
-written to the audit log with the moderator and IP — the log records *that* a
-key was shown, never the key.
-
-Prefer the terminal when you can: a key on a web page is exposed to anyone with
-your session, any XSS on the page, and your browser history.
-
-**3. From the command line**, no web app involved:
+**Create** (on a trusted machine, offline if you can):
 
 ```bash
-python tools/wallet_tool.py info                      # xpub, derivation, addresses used
-python tools/wallet_tool.py deals --balances          # every deal address + what it holds
-python tools/wallet_tool.py key AMM-3-XXXX --private  # that deal's address + WIF
-python tools/wallet_tool.py sweep AMM-3-XXXX <dest>   # dry run: shows fee, payout, raw tx
-python tools/wallet_tool.py sweep AMM-3-XXXX <dest> --yes --mark-closed
+python tools/newwallet.py                  # LTC, EVM and Solana phrases + first addresses
+python tools/newwallet.py --family evm --network testnet
 ```
 
-`sweep` is a dry run until you pass `--yes`, and it prints the raw transaction
-so you can inspect or broadcast it elsewhere. `--mark-closed` also settles the
-deal row. Every command re-derives the address from `.env` and compares it to
-the database, so a wrong seed is caught before anything is signed.
+Write each phrase on paper (or metal) and store two copies in different safe
+places **before** any deal uses it. Never photograph it or keep it in cloud
+storage, chat or email.
 
-**4. From any wallet.** The seed is standard BIP39/BIP44, so import your
-`WALLET_MNEMONIC` into Electrum-LTC (or Trust, Ledger, Exodus…) with derivation
-path `m/44'/2'/0'` and every deal address appears in one wallet, spendable
-normally. `wallet_tool.py info` prints the account **xpub** if you only want a
-watch-only view to monitor balances without exposing keys.
+**Give them to the app**, best first:
 
-## Deal chat and evidence
+1. `*_ENCRYPTED` — `python tools/seedcrypt.py encrypt EVM_MNEMONIC` prints an
+   `EVM_MNEMONIC_ENCRYPTED=amm1:…` line (AES-256-GCM, scrypt key). Give the
+   app the key via `SEED_ENCRYPTION_KEY_FILE` pointing at a file only the service
+   can read. A leaked `.env` or backup then reveals nothing.
+2. `*_FILE` — `EVM_MNEMONIC_FILE=/run/secrets/evm_mnemonic` (Docker secrets or a
+   `chmod 600` file owned by the service user).
+3. Plain `EVM_MNEMONIC=…` in `.env` (`chmod 600`) — simplest, least protected.
 
-Each deal room is a live chat between the two traders. Messages and system
-cards share one transcript, so the record a moderator reads is the record the
-traders saw.
+Seeds and keys are never logged (a redaction filter strips anything that looks
+like one), never sent to the browser, and private-key export in Admin is off
+unless `WALLET_EXPOSE_KEYS=true`.
 
-* **Live.** Updates arrive over server-sent events; if that connection drops the
-  page silently falls back to polling, so the room keeps working either way.
-  The dot in the channel header is green while the stream is live.
-* **Attachments.** Screenshots and files (`📎`, drag-and-drop, or paste from the
-  clipboard) up to `UPLOAD_MAX_MB`. Images are re-encoded server-side through
-  Pillow, which strips EXIF and discards anything hiding behind an image
-  extension — a file that only pretends to be a PNG is rejected. Non-images
-  always download rather than render.
-* **Private by default.** Files live in `data/uploads`, never under the static
-  folder, and are served only to the two participants and moderators.
-* **Staff are visible.** A moderator posting in a room is tagged `STAFF`, so
-  nobody can impersonate support inside a deal.
+**Back up the database too** — nightly with `tools/backup_db.py` (the timer /
+compose command does it) and copy the snapshots off the server. The seed
+recreates every key; the database says which derivation index belongs to which
+deal and what it holds. Backups contain no keys.
 
-## Moderating disputes
+**Recover** after losing the server: restore `.env` (or the secret files) and the
+latest database snapshot into `data/automm.sqlite3`, start the app, then run
+`python tools/wallet_tool.py deals --balances` to see every address and what
+it holds. The same seed in any BIP39 wallet (Electrum-LTC, MetaMask/Rabby,
+Phantom — using the derivation paths above) reaches the same funds, and
+`wallet_tool.py key <DEAL>` / `sweep <DEAL> <to>` work without the web app.
 
-`/admin` is the moderator console, open only to `ADMIN_EMAILS`.
+## Setting up the EVM and Solana wallets
 
-* **Dispute queue** — open cases sorted by money at stake, then by how long they
-  have waited. Opening a dispute emails `MOD_ALERT_EMAILS` immediately.
-  Traders can open one as soon as a payment reaches the escrow address (so an
-  underpaid deal stuck confirming can ask for help); before that there is
-  nothing for a moderator to move, and cancelling is the way out.
-* **Case view** — the full transcript *including the traders' chat and their
-  attachments*, the on-chain facts (escrow address, funding txid, confirmations,
-  amount held), and both traders' histories on one page. Reachable from **View
-  chat** on any deal row, not only open disputes; Release/Refund appear only
-  while the deal actually holds funds.
-* **Private notes** — kept on the case and never included in a participant's
-  view of the deal.
-* **Suspensions** — ban a scammer from the Users tab. The server refuses while
-  that user has a deal holding coins, so nobody is locked out of a payout;
-  resolve the deal first.
-* **Deleting accounts** — **Delete** on a user row, or **Bulk delete…** to clear
-  every account that belongs to no deal (how you clean out test logins). An
-  account still attached to any deal is refused, so a transcript can never end
-  up pointing at a user who no longer exists — suspend those instead. Your own
-  account and other moderators are always skipped.
-* **Audit log** — every force-release, refund, ban, note, chat search and
-  deletion is recorded with the moderator who did it. Moderator power is
-  reviewable too.
+One phrase covers **all three EVM chains** (Ethereum, Polygon, BNB Smart
+Chain — same addresses on each, so USDT/USDC on Polygon and BSC and ETH share
+it); a second phrase covers **Solana**. Use new phrases made for the escrow,
+never your personal wallet.
 
-### Deleting deals
-
-From the **Deals** tab: **Delete** on one row, or **Bulk delete…** for a whole
-status at once.
-
-* **Archive** (the default) hides a deal from both traders and from every admin
-  list, but keeps the row, the transcript and its evidence. Reversible with
-  **Restore** — tick *show archived* to find it again.
-* **Delete forever** erases the deal, its messages, its ratings, its notes and
-  its uploaded files from disk. There is no undo.
-* **The chain is only queried when you ask.** Deleting never calls the chain API
-  behind your back — hosted APIs are rate limited, and a delete that depends on
-  one fails exactly when the quota runs out. Press **Check on-chain** in the
-  delete dialog (or tick the box in bulk delete) to look up the escrow address
-  balance on demand.
-* **A deal in a funded state is still refused** by a plain delete; tick *delete
-  it anyway* to override. If you did run a check and it found coins, the delete
-  is refused regardless — a verified balance always wins.
-* **The audit log records how much verification stood behind each deletion**,
-  marking entries `chain-verified` or `not chain-verified`, so an unchecked
-  deletion is never mistaken for a checked one.
-* **Bulk delete always previews first**, listing what would go and what was
-  skipped.
-* When the last deal with an address is removed, the address counter resets to
-  0, so a freshly imported wallet sees new deposit addresses inside its default
-  gap limit.
-
-## Database browser and backups
-
-The **Database** tab browses what the site already stores — deals, users, chat,
-payouts and the audit log — with search, paging and CSV export.
-
-**Download backup** takes a consistent snapshot with SQLite's online backup API
-while the server keeps running. Keep one alongside your wallet phrase: the
-phrase alone is not enough, because this database maps each deal to its
-derivation index.
-
-## Setting up email
-
-Without SMTP the site prints sign-in codes to the console, which means only the
-person watching the terminal can sign in. To let anyone else use it:
-
-
-Gmail is fine for testing and low volume (~500 mails/day):
-
-1. Turn on 2-step verification on the Google account.
-2. Create an **App Password** at <https://myaccount.google.com/apppasswords> —
-   your normal password will not work.
-3. In `.env`:
-
-   ```ini
-   SMTP_HOST=smtp.gmail.com
-   SMTP_PORT=587
-   SMTP_TLS=true
-   SMTP_USER=you@gmail.com
-   SMTP_PASS=abcdefghijklmnop      # the 16-character app password, no spaces
-   MAIL_FROM=Cold MM <you@gmail.com>
-   ```
-
-   `MAIL_FROM` must be that same address — Gmail rejects or rewrites anything
-   else.
-
-4. Restart, then prove it works:
+1. **Create them** (on the machine that runs the site, or an offline one):
 
    ```bash
-   .venv\Scripts\python tools\mailtest.py you@example.com
+   .venv\Scripts\python tools\newwallet.py --save          # Windows
+   .venv/bin/python tools/newwallet.py --save               # Linux/macOS
    ```
 
-   It sends the real sign-in template and, when something is wrong, says which
-   step failed — connection, STARTTLS, login or the From address — with the fix.
+   It creates a phrase only for chain families that have none in `.env` yet
+   (it never replaces an existing seed — that one controls deal funds), prints
+   each phrase with its first addresses and the **gas wallet** address, asks
+   you to type `SAVED` once you have written them down, then writes
+   `EVM_MNEMONIC=` / `SOLANA_MNEMONIC=` into `.env` and re-checks the file.
+   Without `--save` it only prints them.
+2. **Write each phrase down** — two paper copies, kept in different places.
+   Anyone with the phrase can take every deal's funds on that chain.
+3. **Optional, recommended**: encrypt them at rest —
+   `python tools/seedcrypt.py encrypt EVM_MNEMONIC` — and keep the key in the
+   file named by `SEED_ENCRYPTION_KEY_FILE` (see [Seeds](#seeds)).
+4. **Set fee addresses** (your own wallets, not the escrow ones):
+   `EVM_FEE_ADDRESS=0x…` and `SOLANA_FEE_ADDRESS=…`. Without them no escrow fee
+   or token network fee is charged on those chains.
+5. **RPC endpoints**: add `RPC_URLS_ETHEREUM`, `RPC_URLS_POLYGON`, `RPC_URLS_BSC`
+   and `RPC_URLS_SOLANA` with your provider keys (see
+   [Payment scanning](#payment-scanning-and-api-calls)).
+6. **Fund the gas wallet** (printed as `gas wallet m/44'/60'/1'/0/0 0x…`, also
+   shown in Admin → Overview → Gas wallets): a little **POL on Polygon** and
+   **BNB on BSC** pays the gas for USDT/USDC payouts. Solana and native ETH/LTC
+   deals need no gas wallet — each deposit address pays its own fee.
+7. **Restart** (close the window and run `start.bat` again). ETH, SOL, USDT and
+   USDC appear in the coin picker; `python tools/wallet_tool.py preflight`
+   checks everything.
+8. **Try it on testnet first**: `NETWORK=testnet`, testnet phrases
+   (`newwallet.py --network testnet`), then `python tools/testnet_e2e.py SOL
+   --airdrop` and the other coins — see [Tests](#tests-testnets-and-proving-it-works).
 
-**For a real launch**, use a transactional provider on your own domain
-(Brevo, Resend, Mailgun, Postmark all have free tiers). Same four settings, but
-you verify the domain and publish SPF and DKIM records, which is what keeps
-sign-in codes out of spam. A Gmail account sending to strangers gets filtered
-quickly.
+To look at the funds in a normal wallet app, the paths match the usual ones:
+MetaMask/Rabby (`m/44'/60'/0'/0/n` — account 1 is deal index 0) and Phantom /
+Solflare (`m/44'/501'/n'/0'`). Only import an escrow phrase into a wallet app
+on a trusted device, and never while the site could be paying out from the
+same address.
 
-Ports: `587` with `SMTP_TLS=true` (STARTTLS) is the usual choice. If your
-network blocks it, use `465` with `SMTP_SSL=true` and `SMTP_TLS=false`.
+## Gas for token payouts
 
-### Tidying .env
+USDT/USDC deposit addresses hold no POL/BNB, so a token payout first sends
+native gas from a dedicated **gas wallet** (EVM phrase, `m/44'/60'/1'/0/0`),
+then the token transfer. To cover that cost each token payout carries a small
+**flat network fee in the token** (e.g. 0.10 USDT, `network_fee` in
+`assets.toml`), shown to both traders before they agree and sent to your fee
+address. Keep the gas wallet funded: Admin → Overview → *Gas wallets* shows each
+balance and warns below `gas_wallet_min`; if it runs dry the payout waits
+(never fails) and moderators are alerted until you top it up. Leftover gas at
+deposit addresses is dust by design (sized per transfer).
 
-`.env` grows messy as settings get added and commented out. This rewrites it
-into numbered sections — wallet first, console last — each opening with a small
-legend of what its keys do, without changing a single value:
+## Adding a coin or a network
 
-```bash
-python tools/refactor_env.py            # dry run: says what would change
-python tools/refactor_env.py --write    # do it, backing up to data/backups/
-python tools/refactor_env.py --example  # regenerate .env.example to match
+A **token on an existing EVM network** is configuration only — add to
+`config/assets.toml`:
+
+```toml
+[asset."DAI-POLYGON"]
+network = "polygon"
+symbol = "DAI"
+name = "Dai"
+kind = "token"
+decimals = 18                      # verify on the explorer - the app checks it on chain at start
+invoice_decimals = 2
+coingecko = "dai"
+stable = true
+peg_usd = "1"
+network_fee = "0.10"
+order = 8
+
+  [asset."DAI-POLYGON".mainnet]
+  contract = "0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063"
+
+  [asset."DAI-POLYGON".testnet]
+  contract = ""                    # empty = disabled on testnet
 ```
 
-Every key you have set keeps its exact value, keys you never set appear with
-their current default, and anything the app no longer reads is dropped.
-Settings whose default is derived from another setting — `DEV_MODE`,
-`DEV_SHOW_CODES` — are written commented out, because pinning a literal there
-would change behaviour. A value that needs quoting (a password containing
-` #`, say) is quoted, and the new file is parsed back before it is saved: if
-any value would come out different, nothing is written. Values are never
-printed, only key names. Delete the backup it leaves in `data/backups/` once
-you have checked the result — it holds your secrets in plain text.
+then add its icon to `web/partials/coins.html` / `COIN_SYMBOL` in
+`web/static/js/common.js`, and remove it from `watch_tokens` if it was listed
+there. The worker's health check refuses a token whose on-chain decimals
+disagree with the config.
 
-## Checking for payment
+A **new EVM network** is a `[network.<id>]` block (chain id, RPC URLs,
+explorers, confirmations, `tx_type`, testnet sub-table) — the EVM adapter and
+key derivation are shared. A **new chain family** needs an adapter implementing
+`app/chains/base.py:ChainAdapter` (derive address, get balance, scan deposits,
+confirmations, build/sign/broadcast payout, fee estimate, validate address),
+registered in `app/chains/registry.py`, plus a fake node for tests.
 
-**Nothing polls the blockchain on a timer.** Opening or refreshing a deal room
-costs no API calls. The chain is read only inside a *scan window*, and the only
-thing that opens one is a person pressing **Check for payments**.
+## Operating it
 
-A press starts a window of `SCAN_WINDOW_SECONDS` (2 minutes) during which the
-server looks at the deposit address every `SCAN_POLL_SECONDS` (15s) — eight
-lookups — and then stops. If the payment has not turned up, the button comes
-back and the sender presses it again. So the cost of watching is fixed and
-visible: one press, eight lookups, never a background drip.
+* **Admin → Overview** — what needs attention (disputes, stuck payouts, blocked
+  coins, offline worker, low gas), volume and fees per coin, coins held now.
+* **Payouts that need attention** retry from their last recorded step — never
+  resend blindly from a wallet while a job exists.
+* **Logs** — structured, levels + timestamps + deal code; `LOG_FORMAT=json` for
+  log shippers. `docker compose logs -f` / `journalctl -u coldmm-worker -f`.
+* **Upgrades** — pull, rebuild/restart; database migrations run automatically
+  at start and are recorded in `schema_migrations`. Back up first.
+* **Changing confirmations or fees** — Admin → Settings (audited, applies to new
+  invoices).
 
-The window lives in the database rather than the browser, which is what makes it
-behave sensibly:
-
-* both sides of the deal see the same countdown;
-* closing the tab, or the phone sleeping, does not stop the scan;
-* a server restart mid-scan picks the window back up;
-* pressing twice does not double the cost — the second press is refused with the
-  time remaining.
-
-The room shows where the deal stands the whole time:
-
-* *Waiting for 1.96 LTC at the escrow address* with a spinner, plus **Check for
-  payments**, and a line saying how many times it has looked and when.
-* While scanning: *Scanning the blockchain for your payment*, a countdown, a
-  bar draining over the two minutes, and `checked 3 times · next look in 8s`.
-  The button itself becomes `Scanning… 1:47` and is disabled.
-* Once a payment is seen: *Payment received — waiting for 1 confirmation* and a
-  `0/1 confirmed` progress bar. The window keeps running, so a quick block can
-  carry the deal to funded with no second press.
-* Once it clears: a green tick, *Funds secured in escrow — safe to deliver*.
-
-`SCAN_MAX_PER_HOUR` (12) caps how often one deal can be scanned, so a bored user
-cannot spend an hour's API budget in five minutes; set it to 0 to remove the cap.
-If the chain API fails mid-window the error appears in the room and the window
-keeps retrying rather than giving up.
-
-An unpaid invoice is never auto-expired, because nothing is watching the address
-on a timer: expiring it unseen could abandon an address that was actually paid.
-It stays open until someone scans it or cancels the deal.
-
-## Reading the console
-
-The console uses the website's palette — ice-blue accent on graphite greys,
-with green, amber and red only where something needs a look (24-bit colour on
-Windows Terminal and other modern terminals, 256 colours elsewhere).
-
-Startup prints what the instance actually is, one row per concern with a status
-chip on the right, then anything to fix before real money moves:
+## Project layout
 
 ```
-  ❄  Cold MM                                 Automated Litecoin Escrow
-  ────────────────────────────────────────────────────────────────────
-  chain      mainnet · blockcypher → blockchair                 ● live
-  wallet     WALLET_MNEMONIC                                     ● set
-             first address  LiT8yqY4gLouAUqY6xznt6cfwSLJSjKYTT
-  payments   2 confirmations · chain read only when someone asks
-             2 min scans · 8 looks each · max 12/hour per deal
-  mail       SMTP · smtp.gmail.com:587                            ● on
-  staff      you@example.com
-  site       https://your-domain
-
-  ✓  nothing to check — ready for real money
-  ────────────────────────────────────────────────────────────────────
-  ●  ready  http://127.0.0.1:5000                       Ctrl+C to stop
-```
-
-After that, requests and events share one aligned grid:
-
-```
-  09:33:56  POST    CMM-1-FQ2I57RD4U4H › amount.correct         200    13 ms
-  09:33:56  ◆       deal CMM-1-FQ2I57RD4U4H invoiced $95.00     1.96 LTC to LdW6ng… (index 0)
-  09:34:05  ✓       deal CMM-1-FQ2I57RD4U4H funded              1.96 LTC held · noah may now deliver
-```
-
-* **Requests** — time, method, what was asked for, status, duration. Deal
-  actions name themselves instead of repeating the same URL, and a failed
-  request shows the error the user saw.
-* **Events** — plain sentences for the things that matter, marked by a glyph:
-  `✓` done, `◆` money, `◇` scanning, `@` sign-ins, `▲` needs a look, `✕` failed.
-  Assets and avatars are hidden so they cannot bury the events.
-
-`LOG_REQUESTS=quiet|normal|verbose` controls the noise; `LOG_COLOR=never` if you
-pipe the output to a file. Redirected output is written as UTF-8, so the rules
-and glyphs survive in `data/server.log`.
-
-## Verifying it before trusting it with money
-
-```bash
-.venv\Scripts\python tools\selftest.py        # 38 checks, no network needed
-.venv\Scripts\python tools\verify_sighash.py  # replays real on-chain signatures
-.venv\Scripts\python tools\e2e.py --flow release
-.venv\Scripts\python tools\e2e.py --flow refund
-.venv\Scripts\python tools\e2e.py --flow dispute
-.venv\Scripts\python tools\e2e.py --flow admin --admin-email you@example.com
-.venv\Scripts\python tools\e2e.py --flow chat --admin-email you@example.com
-.venv\Scripts\python tools\e2e.py --flow moderation --admin-email you@example.com
-```
-
-* `selftest.py` — BIP32 vectors 1 and 3, the BIP39 trezor vector, BIP44
-  addresses, BIP173 bech32 vectors, address validation, and a transaction that
-  is re-parsed by an independent deserialiser with every signature verified.
-* `verify_sighash.py` — pulls confirmed Litecoin transactions off the chain and
-  checks that this codebase's sighash reproduces the digest their real
-  signatures commit to. A locally self-consistent signer can still be wrong;
-  this is what catches that.
-* `e2e.py` — drives two logged-in users through a whole deal against a running
-  server (needs `CHAIN_PROVIDER=mock`). `--flow chat` covers messaging, evidence
-  uploads and the upload rules (executables, fake images, oversized files and
-  outsiders reading evidence are all rejected). `--flow moderation` covers the
-  dispute queue, private notes, the ban rules, the audit trail and the backup.
-
-Each email address can request a sign-in code every 10 seconds (the sign-in
-page counts the wait down on its **Resend code** link) and 6 codes an hour.
-The script waits out the 10 seconds by itself. The test traders get a fresh
-address every run, but the `--admin-email` does not: after six runs within an
-hour with the same one, use another address from `ADMIN_EMAILS` or wait. That
-is the limiter working rather than a failure.
-
----
-
-## Layout
-
-```
-run.py                  entry point
 app/
-  __init__.py           app factory, wiring, security headers
-  config.py             .env loading and defaults
-  db.py                 sqlite schema + helpers
-  auth.py               email one-time codes, sessions, guards
-  escrow.py             the deal state machine (all money logic)
-  bus.py                in-process pub/sub behind the live updates
-  uploads.py            attachment validation, image re-encoding, storage
-  wallet.py             HD wallet, one address per deal
-  scanner.py            services open scan windows / ticket expiry
-  routes.py             pages + JSON API
-  errors.py             every failure turned into a response, in one place
-  mailer.py             SMTP with a console fallback
-  ltc/
-    keys.py             base58, BIP32/39, addresses, bech32
-    tx.py               scripts, fees, transaction building + signing
-    chain.py            blockcypher / blockchair / mock providers
-    rates.py            USD price with fallbacks
-web/                    Jinja templates + static assets
-  base.html             shared shell: head, nav, theme, window.CFG
-  partials/icons.html   the SVG icon sprite, inlined into every page
-  index / dashboard / deal / admin / tos / error .html
-  static/css/app.css    the whole design system, one token set per theme
-  static/js/
-    common.js           api(), toasts, modals, formatting, nav, statuses
-    theme.js            light/dark, applied before first paint
-    landing.js          landing page: sign-in, stats, reveal, FAQ
-    dashboard.js        deal list, mini stats, create/join, profile
-    deal.js             deal room: feed, actions, scan clock, SSE
-    admin.js            moderation console: cases, deals, users, wallet, db
-    chat.js             transcript renderers shared by the deal room + case view
-deploy/                 Caddyfile, systemd unit, DEPLOY.md
-tools/                  newwallet, selftest, verify_sighash, e2e,
-                        mailtest, wallet_tool, refactor_env
-data/                   sqlite db, wallet dev seed, logs (git-ignored)
+  chains/        adapters: litecoin/, evm/, solana/ (+ fake nodes), HD keys, registry
+  domain/        amounts (exact integer maths), fees, deal state machine
+  services/      deals, funding (watcher), payouts (write-ahead executor), pricing,
+                 moderation, overview, notify, auth, users, health, serialise
+  db/            SQLite access and numbered migrations
+  web/           Flask blueprints: pages, deal/auth/admin/misc APIs
+  worker.py      watcher / payouts / housekeeping threads, leader lease, heartbeat
+  config.py      .env loading, validation, production guard
+config/assets.toml   coins, networks, contracts, confirmations
+web/             Jinja templates, CSS design system, vanilla JS
+tools/           newwallet, seedcrypt, wallet_tool, testnet_e2e, backup_db, mailtest
+tests/           pytest suite (fake chains) + live testnet checks
+deploy/          Caddyfile, systemd units, DEPLOY.md
+Dockerfile, docker-compose.yml
 ```
-
-### How the money is handled
-
-* Each deal derives its own address at `m/44'/2'/0'/0/<n>`; `n` comes from a
-  monotonic counter, so addresses are never reused across deals.
-* Private keys are derived on demand from the seed in `.env` and never stored.
-* Payout sweeps every UTXO at the deal's address in one transaction, so nothing
-  is left stranded, and the network fee is deducted from the payout.
-* `payout_address -> paying` is a conditional SQL update, so two concurrent
-  confirmations cannot both broadcast.
-* A deal that already holds coins can never be expired or silently cancelled —
-  it moves to the refund path instead.
-
----
-
-## Operational notes
-
-* **Custody.** The operator's seed controls every deal's funds. That is what
-  "auto middleman" means; users are trusting whoever runs the instance.
-* **Backups.** Back up the mnemonic *and* `data/automm.sqlite3` — the database
-  maps each deal to its derivation index. The admin Database tab downloads a
-  live snapshot; `data/uploads` holds the evidence files and is worth copying
-  too.
-* **Failover.** `CHAIN_FALLBACK` (default `blockchair`) is tried whenever the
-  primary API errors or throttles, for both deposit detection and broadcasts -
-  one hosted API is otherwise a single point of failure for noticing payments.
-* **Rate limits.** One press of *Check for payments* costs
-  `SCAN_WINDOW_SECONDS / SCAN_POLL_SECONDS` lookups — eight by default — and
-  nothing is spent between presses. `SCAN_MAX_PER_HOUR` bounds the worst case
-  per deal; `python tools/wallet_tool.py preflight` prints that arithmetic
-  against your token's real hourly limit. BlockCypher's tokenless tier throttles
-  quickly, so get a free token before running more than a couple of deals.
-* **Fresh start.** Delete `data/` to wipe all users, deals and the dev seed.
-* **CSRF.** State-changing endpoints are JSON-only with a `Lax` session cookie,
-  which blocks cross-site form posts. If you add form-encoded endpoints, add a
-  token.
-* **Testnet.** `NETWORK=testnet` derives testnet keys, but neither hosted API
-  serves Litecoin testnet — pair it with your own node or stay on `mock` for
-  rehearsals.

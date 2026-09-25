@@ -1,175 +1,223 @@
 {% extends "base.html" %}
-{% block body_attrs %} class="app"{% endblock %}
-{% set nav_home = "/dashboard" %}
 {% block title %}Moderation — {{ cfg.SITE_NAME }}{% endblock %}
-{% block favicon %}&#128737;&#65039;{% endblock %}
+{% block home_link %}/dashboard{% endblock %}
+{% block body_class %}app admin{% endblock %}
 
-{% block nav_badge %}<span class="pill">{{ icon("shield") }} Moderation</span>{% endblock %}
-{% block nav_links %}<a class="navlink" href="/dashboard">{{ icon("arrow-left") }} <span class="desk">Your deals</span></a>{% endblock %}
-{% block nav_actions %}
-  <button class="btn btn-sm btn-ghost btn-icon" onclick="logout()" title="Sign out"
-          aria-label="Sign out">{{ icon("log-out") }}</button>
+{% block nav %}
+  <a class="navlink desk" href="/dashboard">{{ icon("grid") }} Deals</a>
+  <a class="navlink desk on" href="/admin" aria-current="page">{{ icon("shield") }} Admin</a>
+{% endblock %}
+
+{% block nav_end %}
+  <span style="position:relative"><button class="icon-btn" id="bell" type="button" aria-label="Notifications">{{ icon("bell") }}</button></span>
+  <button class="icon-btn" type="button" data-logout aria-label="Sign out">{{ icon("log-out") }}</button>
 {% endblock %}
 
 {% block content %}
-<main class="wrap" id="main">
-  <div class="page-head">
-    <div>
-      <div class="overline">{{ icon("shield-check") }} Signed in as {{ user.email }}</div>
-      <h1>Moderation</h1>
-      <p class="muted">Every action you take here is written to the audit log.</p>
-    </div>
-  </div>
-
-  <div class="tabs" id="tabs">
-    <button class="tab on" data-tab="disputes">{{ icon("flag") }} Disputes<span class="count hidden" id="dcount">0</span></button>
-    <button class="tab" data-tab="deals">{{ icon("clipboard") }} Deals</button>
-    <button class="tab" data-tab="users">{{ icon("users") }} Users</button>
-    <button class="tab" data-tab="wallet">{{ icon("wallet") }} Wallet</button>
-    <button class="tab" data-tab="data">{{ icon("database") }} Database</button>
-    <button class="tab" data-tab="audit">{{ icon("activity") }} Audit log</button>
-  </div>
-
-  <!-- ---------------------------------------------------------- disputes -->
-  <section data-panel="disputes">
-    <div id="caseView" class="hidden"></div>
-
-    <div id="queueView">
-      <div class="card" id="wallet" style="margin-bottom:18px">
-        <h3>Escrow wallet</h3><div class="muted">Loading…</div>
+<main class="page" id="main">
+  <div class="wrap">
+    <div class="page-head">
+      <div>
+        <div class="overline">{{ icon("shield-check", "sm") }} {{ user.email }} · every action is written to the audit log</div>
+        <h1>Moderation</h1>
       </div>
-      <h2 style="font-size:18px;margin-bottom:4px">Open cases</h2>
-      <p class="muted" style="margin:0 0 14px">
-        Sorted by how much is at stake, then by how long it has been waiting.</p>
-      <div id="disputeList" class="grid" style="gap:12px"></div>
-    </div>
-  </section>
-
-  <!-- ------------------------------------------------------------- deals -->
-  <section data-panel="deals" class="hidden">
-    <div class="dbtools">
-      <select id="dealFilter" style="max-width:230px">
-        <option value="">All statuses</option>
-        <option value="disputed">Disputed</option>
-        <option value="funded">Funded</option>
-        <option value="payout_address">Awaiting payout address</option>
-        <option value="awaiting_payment">Awaiting payment</option>
-        <option value="confirming">Confirming</option>
-        <option value="completed">Completed</option>
-        <option value="refunded">Refunded</option>
-        <option value="cancelled">Cancelled</option>
-        <option value="expired">Expired</option>
-      </select>
-      <button class="btn" onclick="loadDeals()">{{ icon("refresh") }} Refresh</button>
-      <label class="muted" style="display:flex;align-items:center;gap:6px">
-        <input type="checkbox" id="showArchived" style="width:auto"
-               onchange="loadDeals()"> show archived
-      </label>
-      <span class="spacer"></span>
-      <button class="btn btn-danger" onclick="openCleanup()">{{ icon("trash") }} Bulk delete…</button>
-    </div>
-    <div class="card table-card">
-      <table class="list">
-        <thead><tr><th>Deal</th><th>Sender</th><th>Receiver</th><th>Amount</th>
-          <th>Held</th><th>Status</th><th>Actions</th></tr></thead>
-        <tbody id="dealRows"><tr><td colspan="7" class="muted cell-pad">Loading…</td></tr></tbody>
-      </table>
-    </div>
-  </section>
-
-  <!-- ------------------------------------------------------------- users -->
-  <section data-panel="users" class="hidden">
-    <div class="dbtools">
-      <input type="text" id="userSearch" placeholder="Search username or email…">
-      <button class="btn" onclick="loadUsers()">{{ icon("search") }} Search</button>
-      <span class="spacer"></span>
-      <button class="btn btn-danger" onclick="openUserCleanup()">{{ icon("trash") }} Bulk delete…</button>
-    </div>
-    <div class="card table-card">
-      <table class="list">
-        <thead><tr><th>User</th><th>Email</th><th>Deals</th><th>Volume</th>
-          <th>Rating</th><th>Open</th><th>State</th><th></th></tr></thead>
-        <tbody id="userRows"><tr><td colspan="8" class="muted cell-pad">Loading…</td></tr></tbody>
-      </table>
-    </div>
-  </section>
-
-  <!-- ------------------------------------------------------------ wallet -->
-  <section data-panel="wallet" class="hidden">
-    <div class="card" id="walletCard" style="margin-bottom:18px">
-      <h3>Escrow wallet</h3><div class="muted">Loading…</div>
+      <div class="row">
+        <span class="small muted" id="updated" aria-live="polite"></span>
+        <button class="btn" type="button" data-refresh>{{ icon("refresh") }} Refresh</button>
+      </div>
     </div>
 
-    <div class="dbtools">
-      <input type="text" id="addrSearch" placeholder="Filter by address, deal or index…">
-      <button class="btn" onclick="loadAddresses()">{{ icon("refresh") }} Refresh</button>
-      <span class="muted">Balances are only fetched when you ask for one.</span>
-    </div>
+    <nav class="tabs" id="tabs" role="tablist" aria-label="Moderation sections">
+      <button class="tab" type="button" role="tab" data-tab="overview">{{ icon("chart") }} Overview</button>
+      <button class="tab" type="button" role="tab" data-tab="cases">{{ icon("flag") }} Cases <span class="n" data-count="cases" hidden></span></button>
+      <button class="tab" type="button" role="tab" data-tab="deals">{{ icon("clipboard") }} Deals</button>
+      <button class="tab" type="button" role="tab" data-tab="users">{{ icon("users") }} Users</button>
+      <button class="tab" type="button" role="tab" data-tab="payouts">{{ icon("send") }} Payouts <span class="n" data-count="payouts" hidden></span></button>
+      <button class="tab" type="button" role="tab" data-tab="wallets">{{ icon("wallet") }} Wallets</button>
+      <button class="tab" type="button" role="tab" data-tab="settings">{{ icon("settings") }} Settings</button>
+      <button class="tab" type="button" role="tab" data-tab="audit">{{ icon("activity") }} Audit log</button>
+      <button class="tab" type="button" role="tab" data-tab="data">{{ icon("database") }} Data</button>
+    </nav>
 
-    <div class="card table-card">
-      <table class="list">
-        <thead><tr><th>#</th><th>Derivation</th><th>Address</th><th>Deal</th>
-          <th>Status</th><th>Balance</th><th>Actions</th></tr></thead>
-        <tbody id="addrRows">
-          <tr><td colspan="7" class="muted cell-pad">Loading…</td></tr>
-        </tbody>
-      </table>
-    </div>
+    <!-- ---------------------------------------------------------- overview -->
+    <section data-panel="overview" role="tabpanel" hidden>
+      <div class="grid grid-4 stat-grid" id="kpis">
+        {% for label in ["Active deals", "Open disputes", "Volume released", "Held in escrow"] %}
+        <div class="card stat"><div class="k">{{ label }}</div><div class="skel line" style="width:60%;height:26px;margin-top:10px"></div></div>
+        {% endfor %}
+      </div>
+      <div id="attention" class="stack" style="margin-top:14px"></div>
+      <div class="admin-grid" style="margin-top:14px">
+        <section class="card" aria-labelledby="chartTitle">
+          <div class="card-head between">
+            <div><h3 id="chartTitle">Released per day</h3><p class="small muted" id="chartSub">USD value of deals released, last 30 days (UTC)</p></div>
+            <button class="btn btn-sm btn-ghost" type="button" data-toggle-table aria-expanded="false" aria-controls="chartTable">{{ icon("clipboard", "sm") }} Table</button>
+          </div>
+          <div class="viz" id="chart"><div class="skel" style="height:220px"></div></div>
+          <div class="table-wrap" id="chartTable" hidden></div>
+        </section>
+        <section class="card" aria-labelledby="pipeTitle">
+          <div class="card-head"><h3 id="pipeTitle">Deal pipeline</h3></div>
+          <div id="pipeline"><div class="skel line"></div><div class="skel line"></div><div class="skel line"></div></div>
+        </section>
+      </div>
+      <section class="card" style="margin-top:14px" aria-labelledby="coinsTitle">
+        <div class="card-head between">
+          <div><h3 id="coinsTitle">By coin</h3><p class="small muted">Released volume, escrow fees earned and coins held at deal addresses right now</p></div>
+        </div>
+        <div class="table-wrap" id="coins"><div class="skel" style="height:120px"></div></div>
+      </section>
+      <div class="admin-grid" style="margin-top:14px">
+        <section class="card" aria-labelledby="gasTitle">
+          <div class="card-head between">
+            <div><h3 id="gasTitle">Gas wallets</h3><p class="small muted">Pay the gas for token payouts. Balances are fetched from the chains when you ask.</p></div>
+            <button class="btn btn-sm" type="button" data-gas>{{ icon("fuel", "sm") }} Check balances</button>
+          </div>
+          <div id="gas"><p class="small muted">Not checked yet.</p></div>
+        </section>
+        <section class="card" aria-labelledby="healthTitle">
+          <div class="card-head"><h3 id="healthTitle">System</h3></div>
+          <div id="health"><div class="skel line"></div><div class="skel line"></div></div>
+        </section>
+      </div>
+    </section>
 
-    <div class="warnbox" style="margin-top:16px" id="keyNotice"></div>
-  </section>
+    <!-- ------------------------------------------------------------- cases -->
+    <section data-panel="cases" role="tabpanel" hidden>
+      <p class="muted" style="margin:0 0 14px">Disputes and refund requests, most money at stake first, then longest waiting.</p>
+      <div id="caseList" class="stack"></div>
+    </section>
 
-  <!-- ---------------------------------------------------------- database -->
-  <section data-panel="data" class="hidden">
-    <div class="dbtools">
-      <select id="dbTable" style="max-width:190px">
-        <option value="deals">Deals</option>
-        <option value="users">Users</option>
-        <option value="messages">Chat messages</option>
-        <option value="payouts">Payouts</option>
-        <option value="audit_log">Audit log</option>
-      </select>
-      <input type="text" id="dbSearch" placeholder="Search…">
-      <button class="btn" onclick="loadTable(1)">{{ icon("search") }} Search</button>
-      <button class="btn" onclick="exportTable()">{{ icon("file") }} Export CSV</button>
-      <span class="spacer"></span>
-      <button class="btn btn-primary" onclick="backupDb()">{{ icon("database") }} Download backup</button>
-    </div>
-    <p class="muted" style="margin-top:-6px">
-      The backup is a consistent snapshot taken while the server runs — keep one
-      with your wallet phrase, since this database maps every deal to its
-      derivation index. Searching chat is recorded in the audit log.
-    </p>
-    <div class="card table-card">
-      <table class="list">
-        <thead id="dbHead"></thead>
-        <tbody id="dbRows"><tr><td class="muted cell-pad">Loading…</td></tr></tbody>
-      </table>
-    </div>
-    <div class="row" style="justify-content:space-between;align-items:center;margin-top:12px">
-      <span class="muted" id="dbCount"></span>
-      <span class="row" style="gap:8px">
-        <button class="btn btn-sm" id="dbPrev">Previous</button>
-        <button class="btn btn-sm" id="dbNext">Next</button>
-      </span>
-    </div>
-  </section>
+    <!-- ------------------------------------------------------------- deals -->
+    <section data-panel="deals" role="tabpanel" hidden>
+      <form class="toolbar" id="dealFilters">
+        <label class="sr-only" for="dealSearch">Search deals</label>
+        <input class="input" id="dealSearch" type="search" placeholder="Code, username or deposit address…">
+        <label class="sr-only" for="dealStatus">Status</label>
+        <select class="input" id="dealStatus"></select>
+        <label class="sr-only" for="dealAsset">Coin</label>
+        <select class="input" id="dealAsset"></select>
+        <label class="check"><input type="checkbox" id="dealArchived"> Archived</label>
+        <span class="spacer"></span>
+        <button class="btn btn-danger" type="button" data-cleanup-deals>{{ icon("trash") }} Bulk delete…</button>
+      </form>
+      <div class="card flush table-wrap"><table class="list" aria-label="Deals">
+        <thead><tr><th>Deal</th><th>Coin</th><th>Buyer</th><th>Seller</th><th class="num">Amount</th><th class="num">Held</th><th>Status</th><th>Updated</th></tr></thead>
+        <tbody id="dealRows"></tbody></table></div>
+    </section>
 
-  <!-- --------------------------------------------------------------- audit -->
-  <section data-panel="audit" class="hidden">
-    <div class="card table-card">
-      <table class="list">
-        <thead><tr><th>When</th><th>Moderator</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead>
-        <tbody id="auditRows"><tr><td colspan="5" class="muted cell-pad">Loading…</td></tr></tbody>
-      </table>
-    </div>
-  </section>
+    <!-- ------------------------------------------------------------- users -->
+    <section data-panel="users" role="tabpanel" hidden>
+      <form class="toolbar" id="userFilters">
+        <label class="sr-only" for="userSearch">Search users</label>
+        <input class="input" id="userSearch" type="search" placeholder="Username or email…">
+        <span class="spacer"></span>
+        <button class="btn btn-danger" type="button" data-cleanup-users>{{ icon("trash") }} Bulk delete…</button>
+      </form>
+      <div class="card flush table-wrap"><table class="list" aria-label="Users">
+        <thead><tr><th>User</th><th>Email</th><th class="num">Completed</th><th class="num">Volume</th><th>Rating</th><th class="num">Open</th><th>Joined</th><th>Last active</th><th>State</th></tr></thead>
+        <tbody id="userRows"></tbody></table></div>
+    </section>
+
+    <!-- ----------------------------------------------------------- payouts -->
+    <section data-panel="payouts" role="tabpanel" hidden>
+      <div class="toolbar">
+        <div class="seg" role="radiogroup" aria-label="Payout state" id="jobFilter">
+          <button type="button" class="on" data-job-state="" role="radio" aria-checked="true">All</button>
+          <button type="button" data-job-state="attention" role="radio" aria-checked="false">Needs attention</button>
+          <button type="button" data-job-state="failed" role="radio" aria-checked="false">Failed</button>
+          <button type="button" data-job-state="running" role="radio" aria-checked="false">Running</button>
+          <button type="button" data-job-state="queued" role="radio" aria-checked="false">Queued</button>
+          <button type="button" data-job-state="done" role="radio" aria-checked="false">Done</button>
+        </div>
+      </div>
+      <p class="small muted" style="margin:-4px 0 12px">Every payout is written down before it is signed and sent, so a retry can never pay twice. "Needs attention" is usually an empty gas wallet or an unreachable node.</p>
+      <div class="card flush table-wrap"><table class="list" aria-label="Payout jobs">
+        <thead><tr><th>#</th><th>Deal</th><th>Kind</th><th>Coin</th><th>State</th><th>Transactions</th><th class="num">Attempts</th><th>Updated</th><th></th></tr></thead>
+        <tbody id="jobRows"></tbody></table></div>
+    </section>
+
+    <!-- ----------------------------------------------------------- wallets -->
+    <section data-panel="wallets" role="tabpanel" hidden>
+      <div id="families" class="grid grid-3"></div>
+      <div id="keyNotice" style="margin-top:14px"></div>
+      <div class="toolbar" style="margin-top:18px">
+        <label class="sr-only" for="addrSearch">Filter addresses</label>
+        <input class="input" id="addrSearch" type="search" placeholder="Filter by address, deal or index…">
+        <label class="sr-only" for="addrFamily">Chain</label>
+        <select class="input" id="addrFamily">
+          <option value="">All chains</option><option value="litecoin">Litecoin</option>
+          <option value="evm">EVM (ETH, Polygon, BSC)</option><option value="solana">Solana</option>
+        </select>
+        <span class="small muted">Balances are only fetched when you press Check.</span>
+      </div>
+      <div class="card flush table-wrap"><table class="list" aria-label="Deposit addresses">
+        <thead><tr><th>Chain</th><th class="num">#</th><th>Address</th><th>Deal</th><th>Status</th><th>Balance</th><th></th></tr></thead>
+        <tbody id="addrRows"></tbody></table></div>
+    </section>
+
+    <!-- ---------------------------------------------------------- settings -->
+    <section data-panel="settings" role="tabpanel" hidden>
+      <form id="settingsForm" class="stack">
+        <div class="admin-grid">
+          <section class="card" aria-labelledby="feesTitle">
+            <div class="card-head"><div><h3 id="feesTitle">Escrow fee per coin</h3>
+              <p class="small muted">Percent of the amount, taken from the payout on release. Refunds never pay it. Applies to invoices issued from now on. Empty = the default.</p></div></div>
+            <div id="feeFields"></div>
+          </section>
+          <section class="card" aria-labelledby="confTitle">
+            <div class="card-head"><div><h3 id="confTitle">Confirmations per network</h3>
+              <p class="small muted">How deep a payment must be before a deal counts as funded. Lower is faster but riskier. Applies to invoices issued from now on.</p></div></div>
+            <div id="confFields"></div>
+          </section>
+        </div>
+        <div class="row" style="justify-content:flex-end"><button class="btn btn-primary" type="submit">{{ icon("check") }} Review &amp; save</button></div>
+      </form>
+    </section>
+
+    <!-- ------------------------------------------------------------- audit -->
+    <section data-panel="audit" role="tabpanel" hidden>
+      <div class="toolbar">
+        <label class="sr-only" for="auditSearch">Filter the audit log</label>
+        <input class="input" id="auditSearch" type="search" placeholder="Filter by moderator, action or target…">
+      </div>
+      <div class="card flush table-wrap"><table class="list" aria-label="Audit log">
+        <thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Detail</th><th>IP</th></tr></thead>
+        <tbody id="auditRows"></tbody></table></div>
+    </section>
+
+    <!-- -------------------------------------------------------------- data -->
+    <section data-panel="data" role="tabpanel" hidden>
+      <form class="toolbar" id="dbForm">
+        <label class="sr-only" for="dbTable">Table</label>
+        <select class="input" id="dbTable">
+          <option value="deals">Deals</option><option value="users">Users</option>
+          <option value="messages">Chat messages</option><option value="payouts">Payouts</option>
+          <option value="audit_log">Audit log</option>
+        </select>
+        <label class="sr-only" for="dbSearch">Search</label>
+        <input class="input" id="dbSearch" type="search" placeholder="Search…">
+        <button class="btn" type="submit">{{ icon("search") }} Search</button>
+        <button class="btn" type="button" data-export>{{ icon("file") }} Export CSV</button>
+        <span class="spacer"></span>
+        <button class="btn btn-primary" type="button" data-backup>{{ icon("database") }} Download backup</button>
+      </form>
+      <p class="small muted" style="margin:-4px 0 12px">The backup is a consistent snapshot of the live database. Keep it with your wallet recovery phrases: it maps every deal to its derivation index. Searching chat messages is recorded in the audit log.</p>
+      <div class="card flush table-wrap"><table class="list" aria-label="Database rows"><thead id="dbHead"></thead><tbody id="dbRows"></tbody></table></div>
+      <div class="row between" style="margin-top:12px">
+        <span class="small muted" id="dbCount"></span>
+        <span class="row"><button class="btn btn-sm" type="button" data-db-page="-1">{{ icon("arrow-left", "sm") }} Previous</button>
+          <button class="btn btn-sm" type="button" data-db-page="1">Next {{ icon("arrow-right", "sm") }}</button></span>
+      </div>
+    </section>
+
+    <!-- --------------------------------------------- case / user detail -->
+    <section id="detail" hidden aria-live="polite"></section>
+  </div>
 </main>
 {% endblock %}
 
-{% block page_data %}
-window.ME = {{ user | tojson }};
-{% endblock %}
+{% block page_data %}window.ME = {{ user | tojson }};{% endblock %}
 
 {% block scripts %}
 <script src="{{ asset('static/js/chat.js') }}"></script>

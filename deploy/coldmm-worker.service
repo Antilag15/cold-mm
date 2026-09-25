@@ -1,0 +1,38 @@
+# Cold MM - worker process: watches deposit addresses, issues payouts,
+# expires idle deals, runs chain health checks. Install with coldmm-web
+# (see the comment there). Several workers may run - a database lease picks
+# one active watcher - but one is all a single server needs.
+
+[Unit]
+Description=Cold MM worker (payment watcher and payouts)
+After=network-online.target coldmm-web.service
+Wants=network-online.target
+
+[Service]
+User=coldmm
+Group=coldmm
+WorkingDirectory=/srv/coldmm
+ExecStart=/srv/coldmm/.venv/bin/python -m app.worker
+Restart=always
+RestartSec=5
+# SIGTERM lets the current payout step finish and releases the watcher lease.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/srv/coldmm/data
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

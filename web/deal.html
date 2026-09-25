@@ -1,88 +1,83 @@
 {% extends "base.html" %}
-{% block body_attrs %} class="app"{% endblock %}
-{% set nav_home = "/dashboard" %}
 {% block title %}{{ deal_code }} — {{ cfg.SITE_NAME }}{% endblock %}
+{% block home_link %}/dashboard{% endblock %}
+{% block body_class %}app deal-page{% endblock %}
 
-{% block nav_links %}
-  <span class="price-tag desk" id="price"></span>
-  <a class="navlink" href="/dashboard">{{ icon("arrow-left") }} <span class="desk">All deals</span></a>
+{% block nav %}
+  <a class="navlink desk" href="/dashboard">{{ icon("grid") }} Deals</a>
+  {% if user.is_admin %}<a class="navlink desk" href="/admin">{{ icon("shield") }} Admin</a>{% endif %}
 {% endblock %}
 
-{% block nav_actions %}
-  <button class="btn btn-sm btn-ghost btn-icon" onclick="logout()" title="Sign out"
-          aria-label="Sign out">{{ icon("log-out") }}</button>
+{% block nav_end %}
+  <span style="position:relative"><button class="icon-btn" id="bell" type="button" aria-label="Notifications">{{ icon("bell") }}</button></span>
+  <a class="user-chip desk" href="/dashboard#profile" title="Your profile"><img src="{{ user.avatar_url }}" alt="">{{ user.username }}</a>
+  <button class="icon-btn" type="button" data-logout aria-label="Sign out">{{ icon("log-out") }}</button>
 {% endblock %}
 
 {% block content %}
-<div class="deal-shell" id="main">
-  <div class="channel">
-    <div class="channel-head">
-      <span class="hash">{{ icon("hash") }}</span>
-      <span class="name" id="chName">deal</span>
-      <span class="sep"></span>
-      <span class="topic" id="chTopic">{{ deal_code }}</span>
-      <span class="spacer"></span>
-      <span class="live off" id="liveDot" title="Connecting…"></span>
-      <span id="chStatus"></span>
-      <a class="btn btn-sm btn-ghost details-link" href="#dealSide">{{ icon("info") }} Details</a>
+<main class="page" id="main">
+  <div class="wrap">
+    <div class="deal-head" id="dealHead">
+      <div class="skel line" style="width:260px;height:28px"></div>
     </div>
 
-    <div class="feed" id="feed">
-      <div class="muted" style="padding:20px 0"><span class="spin"></span> Loading deal…</div>
-    </div>
+    <section class="card pad-sm" aria-label="Deal progress">
+      <ol class="stepper" id="stepper" style="list-style:none;margin:0;padding:6px 0"></ol>
+    </section>
 
-    <div class="actions-bar">
-      <div id="statusStrip"></div>
-      <div class="actions-title" id="actionsTitle">Actions</div>
-      <div class="actions-row" id="actions"></div>
-      <div class="tray hidden" id="tray"></div>
-      <div class="composer">
-        <button class="btn attach" id="attachBtn" title="Attach a screenshot or file"
-                aria-label="Attach a screenshot or file">{{ icon("paperclip") }}</button>
-        <input type="file" id="fileInput" class="hidden" multiple
-               accept="image/*,.pdf,.txt,.log">
-        <input type="text" id="chatInput" maxlength="1500"
-               aria-label="Message the deal room"
-               placeholder="Message the deal room, or drop a screenshot…">
-        <button class="btn btn-primary btn-sm" id="chatSend">{{ icon("send") }} Send</button>
+    <div class="deal-layout" style="margin-top:18px">
+      <div class="deal-main">
+        <section class="card stage" id="stage" aria-live="polite">
+          <div class="skel line" style="width:40%;height:22px"></div>
+          <div class="skel line" style="width:70%"></div>
+          <div class="skel block" style="margin-top:16px"></div>
+        </section>
+
+        <section class="card chat" id="chat" aria-label="Deal chat and activity">
+          <div class="chat-head">
+            {{ icon("message") }} <b>Deal chat &amp; activity</b>
+            <span class="spacer"></span>
+            <span class="live-dot" id="liveDot" title="Connecting…"></span>
+            <span class="tiny muted" id="liveText">connecting</span>
+          </div>
+          <div class="feed" id="feed" tabindex="0" aria-label="Transcript">
+            <div class="skel line"></div><div class="skel line" style="width:60%"></div>
+          </div>
+          <div>
+            <div class="tray hidden" id="tray"></div>
+            <form class="composer" id="composer" autocomplete="off">
+              <button class="icon-btn" type="button" id="attachBtn" aria-label="Attach a screenshot or file">{{ icon("paperclip") }}</button>
+              <input type="file" id="fileInput" class="hidden" tabindex="-1" aria-label="Attach files" multiple accept="image/*,.pdf,.txt,.log">
+              <label class="sr-only" for="chatInput">Message</label>
+              <textarea id="chatInput" rows="1" maxlength="1500" placeholder="Message the deal room… (Enter to send)"></textarea>
+              <button class="btn btn-primary" type="submit" id="chatSend">{{ icon("send") }}<span class="desk">Send</span></button>
+            </form>
+          </div>
+        </section>
       </div>
+
+      <aside class="deal-side" aria-label="Deal details">
+        <section class="card" id="summary"><div class="skel block"></div></section>
+        <section class="card" id="parties"><div class="skel line"></div><div class="skel line"></div></section>
+        <section class="card" id="escrowInfo" hidden></section>
+        <section class="card">
+          <div class="card-head">{{ icon("shield-check") }}<h3>Stay safe</h3></div>
+          <ul class="small dim" style="margin:0;padding-left:18px;display:grid;gap:6px">
+            <li>🔒 Only pay the address shown in this room — never one sent in chat or DM.</li>
+            <li>Staff never message you first and never ask for a payment.</li>
+            <li>Keep every agreement here; it is the record a moderator reads.</li>
+            <li>Release only once you have received exactly what was agreed.</li>
+          </ul>
+        </section>
+      </aside>
     </div>
   </div>
+</main>
 
-  <aside class="side" id="dealSide" aria-label="Deal details">
-    <section class="side-block">
-      <h3>{{ icon("clipboard") }} Deal</h3>
-      <div class="kv"><span>Deal ID</span><b class="mono" style="font-size:12.5px" id="sCode">—</b></div>
-      <div class="kv"><span>Ticket</span><b class="mono" id="sTicket">—</b></div>
-      <div class="kv"><span>Status</span><b id="sStatus">—</b></div>
-      <div class="kv"><span>Amount</span><b class="mono" id="sAmount">—</b></div>
-      <div class="kv"><span>In LTC</span><b class="mono" id="sLtc">—</b></div>
-      <div class="kv"><span>Network</span><b id="sNet">—</b></div>
-    </section>
-
-    <section class="side-block">
-      <h3>{{ icon("users") }} Parties</h3>
-      <div id="sParties"></div>
-    </section>
-
-    <section class="side-block">
-      <h3>{{ icon("activity") }} Progress</h3>
-      <div class="progress" id="sProgress"></div>
-    </section>
-
-    <section class="side-block">
-      <h3>{{ icon("wallet") }} Escrow address</h3>
-      <div id="sAddress" class="muted">Issued once the amount is agreed.</div>
-    </section>
-
-    <section class="side-block">
-      <h3>{{ icon("shield") }} Stay safe</h3>
-      <p class="muted">Staff never message you first. Never pay an address that
-        did not appear in this room, and keep every negotiation here — it is
-        the only record a moderator can read.</p>
-    </section>
-  </aside>
-</div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs><linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#5ee1ff"/><stop offset="1" stop-color="#8b7cff"/></linearGradient></defs>
+</svg>
 {% endblock %}
 
 {% block page_data %}

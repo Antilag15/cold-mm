@@ -18,8 +18,8 @@ from coincurve import PublicKey
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.ltc import tx as txmod  # noqa: E402
-from app.ltc.keys import b58check_decode  # noqa: E402
+from app.chains.litecoin import tx as txmod  # noqa: E402
+from app.chains.hd import b58check_decode  # noqa: E402
 
 API = "https://api.blockcypher.com/v1/ltc/main"
 TIMEOUT = 25

@@ -4,3 +4,5 @@ data/
 __pycache__/
 *.pyc
 .claude/
+secrets/
+.pytest_cache/

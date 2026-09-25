@@ -1,13 +1,15 @@
 """One place where every failure becomes a response.
 
-Routes raise; nothing has to remember to translate. The rules are:
+Services raise `AppError` subclasses whose message was written for the person
+reading it. Everything else is a bug or an outage: it is logged with a
+traceback and a short reference, and the user sees only a generic sentence
+plus that reference - never a stack trace, an SQL error, a URL or a key.
 
-  * a domain error (AuthError, EscrowError, UploadError) carries its own
-    message and status - it was written for the person reading it,
-  * an HTTP error under /api/ answers in JSON, because that is what the
-    browser's fetch() can actually read; elsewhere it renders a page,
-  * anything unexpected is logged with its traceback and answered with a
-    generic message, so an internal detail never reaches a stranger.
+JSON errors always have the same shape:
+
+    {"error": "Human readable message.", "code": "machine_code", "ref": "4f3a9c"}
+
+(`ref` only for unexpected errors; `retry_after` on rate limits.)
 """
 from __future__ import annotations
 
@@ -16,85 +18,136 @@ import uuid
 from flask import current_app, jsonify, render_template, request
 from werkzeug.exceptions import HTTPException
 
-from . import console
-from .auth import AuthError
-from .escrow import EscrowError
-from .uploads import UploadError
-from .wallet import WalletError
+from . import log
+
+_logger = log.get("errors")
+
+
+class AppError(Exception):
+    status = 400
+    code = "bad_request"
+
+    def __init__(self, message: str, status: int | None = None, code: str | None = None,
+                 retry_after: int | None = None):
+        super().__init__(message)
+        self.message = message
+        if status is not None:
+            self.status = status
+        if code is not None:
+            self.code = code
+        self.retry_after = retry_after
+
+
+class ValidationError(AppError):
+    status, code = 400, "invalid"
+
+
+class AuthRequired(AppError):
+    status, code = 401, "auth_required"
+
+
+class Forbidden(AppError):
+    status, code = 403, "forbidden"
+
+
+class NotFound(AppError):
+    status, code = 404, "not_found"
+
+
+class Conflict(AppError):
+    status, code = 409, "conflict"
+
+
+class RateLimited(AppError):
+    status, code = 429, "rate_limited"
+
+
+class Unavailable(AppError):
+    status, code = 503, "unavailable"
+
 
 PAGES = {                                    # (icon, message) - icons from the sprite
-    404: ("compass", "That page or deal does not exist."),
+    401: ("lock", "Sign in to continue."),
     403: ("lock", "You do not have access to that."),
+    404: ("compass", "That page or deal does not exist."),
+    429: ("clock", "Too many requests. Wait a moment and try again."),
     500: ("alert", "Something went wrong on our side."),
 }
 
 
 def wants_json() -> bool:
-    """API clients get JSON; a browser asking for a page gets a page."""
     return (request.path.startswith("/api/")
             or request.accept_mimetypes.best == "application/json")
 
 
-def _page(code: int, message: str = ""):
-    icon, default = PAGES.get(code, ("alert", "That request could not be completed."))
-    return render_template("error.html", code=code, icon_name=icon,
-                           message=message or default), code
+def _page(status: int, message: str = ""):
+    icon, default = PAGES.get(status, ("alert", "That request could not be completed."))
+    return render_template("error.html", code=status, icon_name=icon,
+                           message=message or default), status
+
+
+def respond(message: str, status: int, code: str, **extra):
+    if wants_json():
+        response = jsonify({"error": message, "code": code, **extra})
+        response.status_code = status
+        if extra.get("retry_after"):
+            response.headers["Retry-After"] = str(extra["retry_after"])
+        return response
+    return _page(status, message)
 
 
 def install(app) -> None:
-    @app.errorhandler(AuthError)
-    @app.errorhandler(EscrowError)
-    def _domain_error(exc):
-        if wants_json():
-            body = {"error": exc.message}
-            retry = getattr(exc, "retry_after", None)
-            if retry:
-                body["retry_after"] = retry          # drives the page's countdown
-            response = jsonify(body)
-            response.status_code = exc.status
-            if retry:
-                response.headers["Retry-After"] = str(retry)
-            return response
-        # A page route raising one (a mistyped deal link) gets a page, in the
-        # error's own words - not a bare JSON body in the browser.
-        return _page(exc.status, exc.message)
+    from .chains.base import ChainError
+    from .domain.amounts import AmountError
+    from .domain.states import TransitionError
+    from .uploads import UploadError
+
+    @app.errorhandler(AppError)
+    def _app_error(exc: AppError):
+        extra = {"retry_after": exc.retry_after} if exc.retry_after else {}
+        return respond(exc.message, exc.status, exc.code, **extra)
+
+    @app.errorhandler(AmountError)
+    def _amount_error(exc):
+        return respond(str(exc), 400, "invalid_amount")
 
     @app.errorhandler(UploadError)
-    @app.errorhandler(WalletError)
-    def _plain_error(exc):
-        return jsonify({"error": str(exc)}), 400
+    def _upload_error(exc):
+        return respond(str(exc), 400, "invalid_upload")
+
+    @app.errorhandler(ChainError)
+    def _chain_error(exc: ChainError):
+        _logger.warning("chain error on %s %s: %s", request.method, request.path, exc)
+        return respond(exc.public, 502 if exc.retryable else 400, "chain_error")
+
+    @app.errorhandler(TransitionError)
+    def _transition(exc):
+        # A race between two actions on the same deal; the client refreshes.
+        _logger.warning("%s on %s", exc, request.path)
+        return respond("This deal changed while you were acting on it. "
+                       "It has been refreshed - check it and try again.", 409, "stale")
 
     @app.errorhandler(HTTPException)
-    def _http_error(exc):
-        code = exc.code or 500
-        # 413 is the one status the framework raises on our behalf, and its
-        # default text ("Request Entity Too Large") explains nothing.
-        if code == 413:
+    def _http_error(exc: HTTPException):
+        status = exc.code or 500
+        if status == 413:
             limit = current_app.config["APP_CONFIG"].UPLOAD_MAX_MB
             message = f"That upload is too large. The limit is {limit:g}MB per file."
-        elif code == 404:
+        elif status == 404:
             message = "Not found."
-        elif code == 405:
+        elif status == 405:
             message = "That address does not accept this kind of request."
+        elif status == 400:
+            message = "The request could not be read."
         else:
-            message = exc.description or exc.name
-        if wants_json():
-            return jsonify({"error": message}), code
-        # A page says it in its own words; only the upload limit needs the
-        # specific number carried across.
-        return _page(code, message if code == 413 else "")
+            message = PAGES.get(status, ("", exc.name))[1]
+        return respond(message, status, {404: "not_found", 405: "method_not_allowed",
+                                         413: "too_large"}.get(status, "http_error"))
 
     @app.errorhandler(Exception)
     def _unexpected(exc):
-        # A reference the operator can grep for in the log, so a user can
-        # report "error 4f3a9c" instead of pasting a stack trace.
-        ref = uuid.uuid4().hex[:6]
-        app.logger.exception("unhandled error [%s] on %s %s",
-                             ref, request.method, request.path)
-        console.event("error",
-                      f"unhandled error on {request.method} {request.path}",
-                      f"{type(exc).__name__}: {exc} · ref {ref}")
-        message = f"Something went wrong on our side (reference {ref})."
-        if wants_json():
-            return jsonify({"error": message, "ref": ref}), 500
-        return _page(500, message)
+        ref = uuid.uuid4().hex[:8]
+        _logger.exception("unhandled error [%s] on %s %s", ref, request.method, request.path,
+                          extra={"ref": ref})
+        return respond(f"Something went wrong on our side (reference {ref}).", 500,
+                       "internal", ref=ref)

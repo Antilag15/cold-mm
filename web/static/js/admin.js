@@ -1,792 +1,1110 @@
-/* Moderation console: disputes queue, case view, deals, users,
-   wallet, database browser and the audit log. */
-const ME = window.ME;
-let dbPage = 1;
+/* Moderation console: overview, cases, deals, users, payouts, wallets,
+   settings, audit log and the database browser.
 
-/* Every loader below talks to the network, so every call site has to survive
-   the network being unhappy. Without this a failed tab load was an unhandled
-   promise rejection and the console just sat there looking broken. */
+   Every control is a data-* hook handled by the delegated listeners at the
+   bottom - no inline handlers - so the page runs under the strict CSP.
+   Views are addressed by the URL hash (#deals, #deal=CODE, #user=12) so the
+   back button and reloads land where the moderator was. */
+const ME = window.ME || {};
+const $ = id => document.getElementById(id);
+const S = {
+  tab: "overview", overview: null, gas: null, addresses: [], audit: [], wallet: null,
+  jobState: "", dbPage: 1, dbPages: 1, settings: null, lastTab: "overview", loadedAt: 0,
+};
+const TABS = ["overview", "cases", "deals", "users", "payouts", "wallets", "settings", "audit", "data"];
+
+/* A loader that fails shows a toast; it never leaves the page half-drawn. */
 function run(job) {
-  return Promise.resolve()
-    .then(job)
-    .catch(err => toast(err.message || "That did not load.", "error"));
+  return Promise.resolve().then(job).catch(err => toast(err.message || "That did not load.", "error"));
 }
 
-/* Deal codes reach these URLs from the ?deal= deep link as well as from our
-   own rows, so they are always encoded. */
-function adminDealApi(code) {
-  return `/api/admin/deals/${encodeURIComponent(code)}`;
+const dealApi = code => `/api/admin/deals/${encodeURIComponent(code)}`;
+const emptyRow = (cols, text) => `<tr><td colspan="${cols}" class="muted cell-pad">${text}</td></tr>`;
+const loadingRow = cols => `<tr><td colspan="${cols}" class="cell-pad"><div class="skel line" style="width:40%"></div></td></tr>`;
+
+function debounce(fn, ms = 300) {
+  let t;
+  return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
 }
 
-/* ------------------------------------------------------------------ tabs */
+function assetOf(id) {
+  return ASSETS[id] || { id, symbol: String(id || "").split("-")[0], label: id };
+}
+
+function coinCell(id) {
+  const a = assetOf(id);
+  return `<span class="row" style="gap:8px;flex-wrap:nowrap">${coinIcon(a, "sm")}<span><b>${esc(a.symbol)}</b>${a.kind === "token" ? `<small class="muted"> ${esc(a.network_name || "")}</small>` : ""}</span></span>`;
+}
+
+function netIcon(network) {
+  const id = NETWORK_SYMBOL[network];
+  return id ? `<svg class="coin sm" aria-hidden="true"><use href="#${id}"></use></svg>` : "";
+}
+
+function dealLink(code) {
+  return `<button class="link-btn" type="button" data-open-deal="${esc(code)}"><code class="chip">${esc(code)}</code></button>`;
+}
+
+function userLink(u, fallback = "—") {
+  if (!u) return `<span class="muted">${fallback}</span>`;
+  const name = typeof u === "string" ? u : u.username;
+  const id = typeof u === "string" ? "" : u.id;
+  return id ? `<button class="link-btn mention" type="button" data-open-user="${esc(id)}">@${esc(name)}</button>`
+            : `<span class="mention">@${esc(name)}</span>`;
+}
+
+function explorerLink(url, label = "explorer") {
+  return url ? `<a class="small" href="${esc(url)}" target="_blank" rel="noopener">${esc(label)} ${icon("external", "sm")}</a>` : "";
+}
+
+function txLinkShort(url, txid) {
+  if (!txid) return "—";
+  return url ? `<a class="mono small" href="${esc(url)}" target="_blank" rel="noopener">${esc(shortAddr(txid, 6))} ${icon("external", "sm")}</a>`
+             : `<span class="mono small">${esc(shortAddr(txid, 6))}</span>`;
+}
+
+function stamp() {
+  S.loadedAt = Date.now() / 1000;
+  $("updated").dataset.at = S.loadedAt;
+  tickUpdated();
+}
+
+function tickUpdated() {
+  const at = Number($("updated").dataset.at || 0);
+  $("updated").textContent = at ? `Updated ${fmtAgo(at)}` : "";
+}
+
+/* ================================================================ routing == */
+function route() {
+  const hash = decodeURIComponent(location.hash.replace(/^#/, ""));
+  const legacy = new URLSearchParams(location.search).get("deal");
+  if (legacy && !hash) { history.replaceState(null, "", `/admin#deal=${encodeURIComponent(legacy)}`); return route(); }
+  if (hash.startsWith("deal=")) return showDetail(() => loadCase(hash.slice(5)));
+  if (hash.startsWith("user=")) return showDetail(() => loadUser(hash.slice(5)));
+  showTab(TABS.includes(hash) ? hash : "overview");
+}
+
+function go(hash) {
+  S.navigated = true;
+  if (location.hash === "#" + hash) route();
+  else location.hash = hash;
+}
+
+function showTab(name) {
+  S.tab = name;
+  S.lastTab = name;
+  document.querySelectorAll("#tabs [data-tab]").forEach(t => {
+    const on = t.dataset.tab === name;
+    t.classList.toggle("on", on);
+    t.setAttribute("aria-selected", String(on));
+    t.tabIndex = on ? 0 : -1;
+  });
+  document.querySelectorAll("[data-panel]").forEach(p => { p.hidden = p.dataset.panel !== name; });
+  $("detail").hidden = true;
+  $("tabs").hidden = false;
+  run(LOADERS[name]);
+}
+
+function showDetail(loader) {
+  document.querySelectorAll("[data-panel]").forEach(p => { p.hidden = true; });
+  document.querySelectorAll("#tabs [data-tab]").forEach(t => t.classList.remove("on"));
+  const view = $("detail");
+  view.hidden = false;
+  view.innerHTML = `<div class="skel" style="height:40px;width:40%"></div><div class="skel" style="height:260px;margin-top:14px"></div>`;
+  window.scrollTo({ top: 0 });
+  run(loader);
+}
+
 const LOADERS = {
-  disputes: () => loadDisputes(),
-  deals: () => loadDeals(),
-  users: () => loadUsers(),
-  wallet: () => loadAddresses(),
-  data: () => loadTable(1),
-  audit: () => loadAudit(),
+  overview: loadOverview, cases: loadCases, deals: loadDeals, users: loadUsers,
+  payouts: loadJobs, wallets: loadWallets, settings: loadSettings, audit: loadAudit, data: () => loadTable(1),
 };
 
-document.querySelectorAll(".tab").forEach(tab => {
-  tab.onclick = () => {
-    document.querySelectorAll(".tab").forEach(t => t.classList.toggle("on", t === tab));
-    const name = tab.dataset.tab;
-    document.querySelectorAll("[data-panel]").forEach(p =>
-      p.classList.toggle("hidden", p.dataset.panel !== name));
-    const load = LOADERS[name];
-    if (load) run(load);
+/* ============================================================== overview == */
+async function loadOverview(fresh = false) {
+  const o = await api("/api/admin/overview" + (fresh ? "?fresh=1" : ""));
+  S.overview = o;
+  stamp();
+  setCount("cases", o.counts.disputes + o.counts.cancel_requests);
+  setCount("payouts", o.attention.length);
+  const c = o.counts;
+  const tile = (label, ico, value, sub, tone = "") => `<div class="card stat${tone ? " " + tone : ""}">
+      <div class="k">${icon(ico, "sm")} ${esc(label)}</div><div class="v">${value}</div><div class="d">${sub}</div></div>`;
+  $("kpis").innerHTML = [
+    tile("Active deals", "activity", c.active.toLocaleString(), `${c.holding} holding funds · ${c.awaiting_payment + c.confirming} awaiting payment`),
+    tile("Open disputes", "flag", c.disputes.toLocaleString(),
+      c.cancel_requests ? `⚠️ plus ${c.cancel_requests} refund request${c.cancel_requests === 1 ? "" : "s"}`
+        : c.disputes ? "⚠️ funds frozen until decided" : "✅ nothing waiting",
+      c.disputes ? "alerting" : ""),
+    tile("Volume released", "coins", compactMoney(o.volume_usd), `${plural(c.completed, "deal")}${c.success_rate !== null ? ` · ${c.success_rate}% success` : ""}`),
+    tile("Held in escrow", "lock", compactMoney(o.held_usd), plural(o.coins.reduce((n, x) => n + x.held_deals, 0), "deal") + " right now"),
+  ].join("");
+  renderAttention(o);
+  renderChart(o.series);
+  renderPipeline(o);
+  renderCoins(o.coins);
+  renderHealth(o);
+  if (S.gas) renderGas(S.gas);
+}
+
+function plural(n, word) {
+  return `${Number(n).toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
+}
+
+function compactMoney(value) {
+  const n = Number(value || 0);
+  if (n >= 1e6) return "$" + (n / 1e6).toFixed(n >= 1e7 ? 1 : 2).replace(/\.0+$/, "") + "M";
+  if (n >= 1e4) return "$" + (n / 1e3).toFixed(1).replace(/\.0$/, "") + "K";
+  return money(n);
+}
+
+/* Tab badges after an action, without redrawing the overview. */
+function refreshCounts() {
+  api("/api/admin/overview?fresh=1").then(o => {
+    setCount("cases", o.counts.disputes + o.counts.cancel_requests);
+    setCount("payouts", o.attention.length);
+  }).catch(() => null);
+}
+
+function setCount(name, n) {
+  const el = document.querySelector(`[data-count="${name}"]`);
+  if (!el) return;
+  el.textContent = n;
+  el.hidden = !n;
+}
+
+function renderAttention(o) {
+  const items = [];
+  if (!o.worker.alive) {
+    items.push(["bad", "❌", "The watcher is not running", "Payments are not being detected and payouts are not sent. Start it with <code>python -m app.worker</code> (or enable RUN_WORKER_IN_PROCESS)." + (o.worker.at ? ` Last seen ${fmtAgo(o.worker.at)}.` : ""), ""]);
+  }
+  Object.entries(o.health || {}).forEach(([id, h]) => {
+    if (h.blocked) items.push(["bad", "❌", `${assetOf(id).label || id} is blocked for new deals`, esc((h.problems || []).join("; ")), ""]);
+    else if (!h.ok) items.push(["warn", "⚠️", `${assetOf(id).label || id}: chain check has warnings`, esc((h.problems || []).join("; ")), ""]);
+  });
+  if (o.counts.disputes) items.push(["warn", "⚠️", `${o.counts.disputes} dispute${o.counts.disputes === 1 ? "" : "s"} waiting for a moderator`, "Funds are frozen until someone decides.", `<button class="btn btn-sm" type="button" data-go="cases">Open cases ${icon("arrow-right", "sm")}</button>`]);
+  o.attention.forEach(j => items.push([j.state === "failed" ? "bad" : "warn", j.state === "failed" ? "❌" : "⚠️",
+    `Payout #${j.id} (${j.kind}) on ${esc(j.code)} ${j.state === "failed" ? "failed" : j.state === "attention" ? "needs attention" : "is retrying"}`,
+    esc(j.last_error || ""), `<button class="btn btn-sm" type="button" data-open-deal="${esc(j.code)}">Open ${icon("arrow-right", "sm")}</button>`]));
+  (S.gas || []).filter(g => g.low).forEach(g => items.push(["warn", "⛽", `${esc(g.name)} gas wallet is low`, `${esc(g.balance)} ${esc(g.symbol)} left (minimum ${esc(g.minimum)}). Token payouts on ${esc(g.name)} will wait until it is topped up.`, ""]));
+  $("attention").innerHTML = items.length
+    ? items.map(([tone, emoji, title, body, action]) => `<div class="alert ${tone}"><span class="emoji" aria-hidden="true">${emoji}</span>
+        <div style="flex:1"><b>${title}</b>${body ? `<div class="small">${body}</div>` : ""}</div>${action}</div>`).join("")
+    : `<div class="alert ok"><span class="emoji" aria-hidden="true">✅</span><div><b>Nothing needs you right now.</b> <span class="small">No disputes, stuck payouts or chain problems.</span></div></div>`;
+}
+
+/* A single-series column chart: one hue, thin columns with a 4px rounded
+   cap, recessive hairline grid, peak labelled, hover/focus tooltip per day. */
+function renderChart(series) {
+  const box = $("chart");
+  const W = Math.max(box.clientWidth || 600, 280);
+  const H = 220;
+  const pad = { l: 48, r: 8, t: 18, b: 26 };
+  const values = series.map(d => d.released_usd);
+  const max = Math.max(...values, 0);
+  const top = niceMax(max);
+  const plotW = W - pad.l - pad.r;
+  const plotH = H - pad.t - pad.b;
+  const band = plotW / series.length;
+  const barW = Math.max(Math.min(24, band - 2), 2);
+  const y = v => pad.t + plotH - (top ? v / top * plotH : 0);
+  const ticks = [0, top / 2, top];
+  const peak = values.indexOf(max);
+  const grid = ticks.map(t => `<line class="grid-line" x1="${pad.l}" x2="${W - pad.r}" y1="${y(t)}" y2="${y(t)}"/>
+      <text x="${pad.l - 8}" y="${y(t) + 4}" text-anchor="end">${esc(axisMoney(t))}</text>`).join("");
+  const bars = series.map((d, i) => {
+    const x = pad.l + i * band + (band - barW) / 2;
+    const h = Math.max(y(0) - y(d.released_usd), d.released_usd > 0 ? 2 : 0);
+    const r = Math.min(4, barW / 2, h);
+    const capY = y(0) - h;
+    const path = h ? `M${x},${y(0)} V${capY + r} Q${x},${capY} ${x + r},${capY} H${x + barW - r} Q${x + barW},${capY} ${x + barW},${capY + r} V${y(0)} Z` : "";
+    return `<g class="col" tabindex="0" data-i="${i}" role="img" aria-label="${esc(fmtDay(d.day))}: ${esc(money(d.released_usd))} released in ${d.released} deals">
+        <rect class="hit" x="${pad.l + i * band}" y="${pad.t}" width="${band}" height="${plotH}"/>
+        ${path ? `<path class="bar" d="${path}"/>` : ""}</g>`;
+  }).join("");
+  const labelEvery = Math.ceil(series.length / Math.max(Math.floor(plotW / 70), 1));
+  const last = series.length - 1;
+  const xLabels = series.map((d, i) => (i === last || (i % labelEvery === 0 && last - i >= labelEvery * 0.75))
+    ? `<text x="${pad.l + i * band + band / 2}" y="${H - 8}" text-anchor="middle">${esc(fmtDay(d.day, true))}</text>` : "").join("");
+  const peakLabel = max > 0 ? `<text class="peak" x="${pad.l + peak * band + band / 2}" y="${y(max) - 6}" text-anchor="middle">${esc(axisMoney(max))}</text>` : "";
+  box.innerHTML = `<svg class="chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-labelledby="chartTitle chartSub">
+      ${grid}<line class="axis" x1="${pad.l}" x2="${W - pad.r}" y1="${y(0)}" y2="${y(0)}"/>${bars}${peakLabel}${xLabels}</svg>
+    ${max === 0 ? `<p class="viz-empty small muted">No deals released in the last 30 days.</p>` : ""}
+    <div class="viz-tip" role="status" hidden></div>`;
+  const tip = box.querySelector(".viz-tip");
+  const show = g => {
+    const d = series[Number(g.dataset.i)];
+    box.querySelectorAll(".col.on").forEach(c => c.classList.remove("on"));
+    g.classList.add("on");
+    tip.replaceChildren();
+    const strong = document.createElement("b");
+    strong.textContent = money(d.released_usd);
+    const line1 = document.createElement("div");
+    line1.className = "small";
+    line1.textContent = `${d.released} released · ${d.opened} opened`;
+    const line2 = document.createElement("div");
+    line2.className = "tiny muted";
+    line2.textContent = fmtDay(d.day);
+    tip.append(strong, line1, line2);
+    tip.hidden = false;
+    const rect = g.querySelector(".hit").getBBox();
+    const scale = box.querySelector("svg").getBoundingClientRect().width / W;
+    const left = (rect.x + rect.width / 2) * scale;
+    tip.style.left = Math.min(Math.max(left, 70), box.clientWidth - 70) + "px";
   };
-});
-
-function ago(seconds) {
-  if (seconds < 3600) return Math.max(1, Math.round(seconds / 60)) + "m";
-  if (seconds < 86400) return Math.round(seconds / 3600) + "h";
-  return Math.round(seconds / 86400) + "d";
+  const hide = () => { tip.hidden = true; box.querySelectorAll(".col.on").forEach(c => c.classList.remove("on")); };
+  box.querySelectorAll(".col").forEach(g => {
+    g.addEventListener("pointerenter", () => show(g));
+    g.addEventListener("focus", () => show(g));
+    g.addEventListener("blur", hide);
+  });
+  box.querySelector("svg").addEventListener("pointerleave", hide);
+  $("chartTable").innerHTML = `<table class="list"><thead><tr><th>Day (UTC)</th><th class="num">Opened</th><th class="num">Released</th><th class="num">Released USD</th></tr></thead>
+    <tbody>${series.slice().reverse().map(d => `<tr><td>${esc(fmtDay(d.day))}</td><td class="num">${d.opened}</td><td class="num">${d.released}</td><td class="num">${esc(money(d.released_usd))}</td></tr>`).join("")}</tbody></table>`;
 }
 
-/* -------------------------------------------------------------- disputes */
-async function loadDisputes() {
-  const { disputes } = await api("/api/admin/disputes");
-  const badge = document.getElementById("dcount");
-  badge.textContent = disputes.length;
-  badge.classList.toggle("hidden", !disputes.length);
-
-  document.getElementById("disputeList").innerHTML = disputes.length ? disputes.map(d => `
-    <div class="card tight">
-      <div class="row" style="justify-content:space-between;align-items:flex-start">
-        <div>
-          <div style="margin-bottom:4px">
-            <code class="chip">${esc(d.code)}</code> ${statusBadge(d.status)}
-            <span class="muted">waiting ${ago(d.opened_ago)}</span>
-          </div>
-          <div style="font-size:14px">
-            <b>${money(d.amount_usd)}</b>
-            ${d.held_ltc ? `<span class="muted"> · ${esc(d.held_ltc)} LTC held</span>` : ""}
-            ${d.evidence ? `<span class="muted"> · ${d.evidence} file(s) of evidence</span>` : ""}
-            ${d.notes ? `<span class="muted"> · ${d.notes} note(s)</span>` : ""}
-          </div>
-          <div class="muted" style="margin-top:5px">
-            ${d.sender ? esc(d.sender.username) + " (sender)" : "—"} vs
-            ${d.receiver ? esc(d.receiver.username) + " (receiver)" : "—"}
-          </div>
-          ${d.reason ? `<div style="margin-top:7px;font-size:13.5px">
-             <b>Reason:</b> ${esc(d.reason)}</div>` : ""}
-        </div>
-        <button class="btn btn-primary" onclick="openCase(${jsArg(d.code)})">Open case ${icon("arrow-right")}</button>
-      </div>
-    </div>`).join("") :
-    `<div class="card"><div class="empty"><div class="empty-ico">${icon("check-circle")}</div><h3>No open disputes</h3><p class="muted">Nothing is waiting for a moderator right now.</p></div></div>`;
+function niceMax(v) {
+  if (v <= 0) return 100;
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  const n = v / p;
+  const step = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
+  return step * p;
 }
 
-/* ------------------------------------------------------------- case view */
-/* Called from inline onclick handlers, so it reports its own failures. */
-function openCase(code) {
-  return run(() => loadCase(code));
+function axisMoney(v) {
+  if (v >= 1e6) return "$" + (v / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+  if (v >= 1e3) return "$" + (v / 1e3).toFixed(1).replace(/\.0$/, "") + "K";
+  return "$" + Math.round(v).toLocaleString();
 }
 
-async function loadCase(code) {
-  const data = await api(`${adminDealApi(code)}/case`);
-  const d = data.deal;
-  // The case view lives in the disputes panel, so show that tab first —
-  // it is reachable from any deal row, not just open disputes.
-  document.querySelectorAll(".tab").forEach(t =>
-    t.classList.toggle("on", t.dataset.tab === "disputes"));
-  document.querySelectorAll("[data-panel]").forEach(p =>
-    p.classList.toggle("hidden", p.dataset.panel !== "disputes"));
-  document.getElementById("queueView").classList.add("hidden");
-  const view = document.getElementById("caseView");
-  view.classList.remove("hidden");
+function fmtDay(ts, short = false) {
+  const d = new Date(ts * 1000);
+  return d.toLocaleDateString([], short ? { month: "short", day: "numeric", timeZone: "UTC" }
+                                        : { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
+}
 
-  const trader = (u, role) => u ? `
-    <div class="trader-card">
-      <div class="name">${esc(u.username)} <span class="muted">— ${esc(role)}</span></div>
-      <div class="muted">${esc(u.email)}</div>
-      <div style="margin-top:6px">${u.deals_done} completed · ${money(u.volume_usd)} volume
-        · ${u.rating ? u.rating + "★" : "no rating"}</div>
-      ${u.banned ? `<div class="badge red" style="margin-top:7px">suspended</div>` : `
-        <button class="btn btn-sm btn-danger" style="margin-top:8px"
-          onclick="banUser(${u.id}, ${jsArg(u.username)}, true)">Suspend</button>`}
-    </div>` : "";
-
-  view.innerHTML = `
-    <button class="btn btn-sm" onclick="closeCase()">${icon("arrow-left")} Back to queue</button>
-    <div class="row" style="margin:18px 0 6px"><h2 style="font-size:24px">Case <span class="mono">${esc(d.code)}</span></h2> ${statusBadge(d.status)}</div>
-    <p class="muted" style="margin:0 0 18px">${esc(d.details)}</p>
-
-    <div class="case-grid">
-      <div>
-        <h3 class="label-h">Full transcript</h3>
-        <div class="case-feed" id="caseFeed"></div>
-
-        ${data.attachments.length ? `
-          <h3 class="label-h" style="margin-top:18px">Evidence (${data.attachments.length})</h3>
-          <div class="evidence">${data.attachments.map(a => a.kind === "image"
-            ? `<a class="attach-image" href="${a.url}" data-lightbox="${a.url}"
-                  data-name="${esc(a.filename)}"><img src="${a.url}" alt=""></a>`
-            : `<a class="attach-file" href="${a.url}" target="_blank" rel="noopener">
-                 <span class="ico">${icon("file")}</span><span class="meta"><b>${esc(a.filename)}</b>
-                 <span class="muted">by ${esc(a.by)}</span></span></a>`).join("")}
-          </div>` : ""}
-      </div>
-
-      <div>
-        <div class="card tight" style="margin-bottom:12px">
-          <h3 class="label-h">${icon("coins")} On-chain facts</h3>
-          <div class="kv-line"><span>Amount</span><b class="mono">${money(d.amount_usd)}</b></div>
-          <div class="kv-line"><span>Held</span><b class="mono">${esc(d.funded_ltc || "0")} LTC</b></div>
-          <div class="kv-line"><span>Confirmations</span><b class="mono">${d.confirmations}/${d.required_confirmations}</b></div>
-          <div class="muted" style="margin-top:8px">Escrow address</div>
-          <div class="mono" style="font-size:11.5px;word-break:break-all">${esc(d.deposit_address || "—")}</div>
-          ${d.funding_txid ? `<div class="muted" style="margin-top:8px">Funding tx</div>
-            <div class="mono" style="font-size:11.5px;word-break:break-all">${esc(d.funding_txid)}</div>` : ""}
-        </div>
-
-        ${trader(data.sender, "sender, paid in")}
-        ${trader(data.receiver, "receiver, delivers")}
-
-        ${RESOLVABLE.includes(d.status) ? `
-        <div class="card tight" style="margin-bottom:12px">
-          <h3 class="label-h">${icon("scale")} Decide</h3>
-          <p class="muted" style="margin:0 0 12px">This moves real coins and cannot be undone.</p>
-          <button class="btn btn-success btn-block" style="margin-bottom:8px"
-            onclick="resolve(${jsArg(d.code)},'release')">${icon("check-circle")} Release to receiver</button>
-          <button class="btn btn-block"
-            onclick="resolve(${jsArg(d.code)},'refund')">${icon("refund")} Refund the sender</button>
-        </div>` : `
-        <div class="card tight" style="margin-bottom:12px">
-          <h3 class="label-h">${icon("scale")} Decide</h3>
-          <p class="muted" style="margin:0">This deal is <b>${esc(d.status)}</b> —
-            ${d.status === "paying"
-              ? "a payout is being broadcast right now."
-              : "there is nothing to release or refund."}</p>
-        </div>`}
-
-        <div class="card tight">
-          <h3 class="label-h">${icon("file")} Moderator notes</h3>
-          <p class="muted" style="margin:0 0 10px">Private — traders never see these.</p>
-          <textarea id="noteText" placeholder="What did you find?" style="min-height:80px"></textarea>
-          <button class="btn btn-sm btn-primary btn-block" style="margin-top:8px"
-            onclick="addNote(${jsArg(d.code)})">Save note</button>
-          <div id="noteList" style="margin-top:12px">${renderNotes(data.notes)}</div>
-        </div>
-      </div>
+function renderPipeline(o) {
+  const c = o.counts;
+  const rows = [
+    ["Setting up", c.setup, "roles, terms, amount"],
+    ["Awaiting payment", c.awaiting_payment, "invoice issued"],
+    ["Confirming", c.confirming, "payment seen"],
+    ["Holding funds", c.holding - c.cancel_requests, "funded, releasing or paying"],
+    ["Refund requested", c.cancel_requests, "waiting for the other trader"],
+    ["Disputed", c.disputes, "frozen for a moderator"],
+  ];
+  const max = Math.max(...rows.map(r => r[1]), 1);
+  $("pipeline").innerHTML = `<div class="hbars" role="list">${rows.map(([label, n, hint]) => `
+      <div class="hbar" role="listitem" title="${esc(hint)}"><span class="lbl">${esc(label)}</span>
+        <span class="track"><i style="width:${n ? Math.max(n / max * 100, 3) : 0}%"></i></span><b class="val">${n}</b></div>`).join("")}</div>
+    <div class="kv-grid" style="margin-top:14px">
+      <div class="kv"><span>Released</span><b>${c.completed.toLocaleString()}</b></div>
+      <div class="kv"><span>Refunded</span><b>${c.refunded.toLocaleString()}</b></div>
+      <div class="kv"><span>Cancelled</span><b>${c.cancelled.toLocaleString()}</b></div>
+      <div class="kv"><span>Expired</span><b>${c.expired.toLocaleString()}</b></div>
+      <div class="kv"><span>Traders</span><b>${o.users.total.toLocaleString()}</b></div>
+      <div class="kv"><span>New this week</span><b>${o.users.new_7d.toLocaleString()}</b></div>
+      <div class="kv"><span>Active today</span><b>${o.users.active_24h.toLocaleString()}</b></div>
+      <div class="kv"><span>Suspended</span><b>${o.users.banned.toLocaleString()}</b></div>
     </div>`;
-
-  document.getElementById("caseFeed").innerHTML =
-    d.events.map(ev => renderEvent(ev, d)).join("");
 }
 
-function renderNotes(notes) {
-  if (!notes.length) return `<span class="muted">No notes yet.</span>`;
-  return notes.map(n => `<div class="note">${esc(n.note)}
-    <div class="who">${esc(n.moderator)} · ${fmtAgo(n.created_at)}</div></div>`).join("");
-}
-
-function closeCase() {
-  document.getElementById("caseView").classList.add("hidden");
-  document.getElementById("queueView").classList.remove("hidden");
-  run(loadDisputes);
-}
-
-async function addNote(code) {
-  const box = document.getElementById("noteText");
-  if (!box.value.trim()) return;
-  try {
-    const { notes } = await api(`${adminDealApi(code)}/notes`,
-                                { body: { note: box.value } });
-    box.value = "";
-    document.getElementById("noteList").innerHTML = renderNotes(notes);
-    toast("Note saved", "ok");
-  } catch (err) { toast(err.message, "error"); }
-}
-
-function resolve(code, action) {
-  modal(`
-    <h2>${action === "release" ? "Force release" : "Force refund"} — ${esc(code)}</h2>
-    <p class="muted" style="margin-top:-4px">
-      Leave the address empty to let the receiving party submit their own.
-      Entering one broadcasts the payout immediately and cannot be reversed.</p>
-    <label class="field"><span>Destination LTC address (optional)</span>
-      <input type="text" id="addr" placeholder="L… / M… / ltc1…"></label>
-    <div class="modal-actions"><button class="btn" data-close>Cancel</button>
-      <button class="btn btn-primary" id="ok">Confirm ${esc(action)}</button></div>`,
-    (el, close) => {
-      el.querySelector("[data-close]").onclick = close;
-      el.querySelector("#ok").onclick = async (ev) => {
-        const btn = ev.currentTarget;
-        btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Working…';
-        try {
-          await api(`/api/deals/${encodeURIComponent(code)}/action`, { body: {
-            action: "admin." + action, address: el.querySelector("#addr").value.trim() } });
-          toast("Done", "ok"); close(); closeCase(); run(loadDeals);
-        } catch (err) {
-          toast(err.message, "error");
-          btn.disabled = false; btn.textContent = "Confirm " + action;
-        }
-      };
-    });
-}
-
-/* ------------------------------------------------------------- deals tab */
-const HOLDS_FUNDS = ["funded", "release_confirm", "payout_address", "paying",
-                     "cancel_requested", "disputed"];
-/* Everything that holds funds except `paying`: that one already has a
-   broadcast in flight, and the server refuses to resolve it. */
-const RESOLVABLE = HOLDS_FUNDS.filter(s => s !== "paying");
-
-async function loadDeals() {
-  const status = document.getElementById("dealFilter").value;
-  const archived = document.getElementById("showArchived").checked;
-  const query = [status ? "status=" + status : "", archived ? "archived=1" : ""]
-    .filter(Boolean).join("&");
-  const { deals } = await api("/api/admin/deals" + (query ? "?" + query : ""));
-  document.getElementById("dealRows").innerHTML = deals.length ? deals.map(d => `
-    <tr${d.archived ? ' style="opacity:.55"' : ""}>
-      <td><a href="/deal/${esc(d.code)}"><code class="chip">${esc(d.code)}</code></a>
-        ${d.archived ? '<span class="badge grey">archived</span>' : ""}</td>
-      <td>${d.sender ? esc(d.sender) : "—"}</td>
-      <td>${d.receiver ? esc(d.receiver) : "—"}</td>
-      <td>${d.amount_usd ? money(d.amount_usd) : "—"}</td>
-      <td>${d.funded_ltc ? esc(d.funded_ltc) + " LTC" : "—"}</td>
-      <td>${statusBadge(d.status)}</td>
-      <td style="white-space:nowrap">
-        <button class="btn btn-sm" onclick="openCase(${jsArg(d.code)})">View chat</button>
-        ${HOLDS_FUNDS.includes(d.status) ? `${RESOLVABLE.includes(d.status) ? `
-          <button class="btn btn-sm btn-success" onclick="resolve(${jsArg(d.code)},'release')">Release</button>
-          <button class="btn btn-sm" onclick="resolve(${jsArg(d.code)},'refund')">Refund</button>` : ""}
-          <button class="btn btn-sm btn-danger" onclick="deleteDeal(${jsArg(d.code)}, false, true)">Delete</button>`
-        : d.archived ? `
-          <button class="btn btn-sm" onclick="restoreDeal(${jsArg(d.code)})">Restore</button>
-          <button class="btn btn-sm btn-danger" onclick="deleteDeal(${jsArg(d.code)}, true, false)">Delete forever</button>`
-        : `
-          <button class="btn btn-sm btn-danger" onclick="deleteDeal(${jsArg(d.code)}, false, false)">Delete</button>`}
-      </td>
-    </tr>`).join("") :
-    `<tr><td colspan="7" class="muted" style="padding:20px">Nothing here.</td></tr>`;
-}
-
-function deleteDeal(code, purge, holdsFunds) {
-  modal(`
-    <h2>${purge ? "Permanently delete" : "Delete"} ${esc(code)}</h2>
-    <p class="muted" style="margin-top:-4px">
-      ${purge
-        ? "This erases the deal, its transcript and its evidence files. It cannot be undone."
-        : "The deal is archived: hidden from everyone, but recoverable, and its transcript is kept."}</p>
-
-    <div class="card tight" style="margin-bottom:14px">
-      <div class="row" style="justify-content:space-between;align-items:center">
-        <b style="font-size:14px">Escrow address balance</b>
-        <button class="btn btn-sm" id="checkChain">Check on-chain</button>
-      </div>
-      <div class="muted" id="chainResult" style="margin-top:8px">
-        Not checked. Nothing queries the blockchain unless you press the button.
-      </div>
-    </div>
-
-    ${holdsFunds ? `<div class="warnbox" style="margin-bottom:14px">
-        This deal's status says it may still be holding funds. Check the address
-        first if you are not sure — deleting it removes the only record of which
-        derivation index it used.</div>
-      <label style="display:flex;gap:8px;align-items:center;font-size:14px;margin-bottom:12px">
-        <input type="checkbox" id="force" style="width:auto">
-        delete it anyway</label>` : ""}
-    <label class="field"><span>Reason (for the audit log)</span>
-      <input type="text" id="reason" placeholder="test data"></label>
-    <div class="modal-actions"><button class="btn" data-close>Cancel</button>
-      <button class="btn btn-danger" id="ok">${purge ? "Delete forever" : "Archive it"}</button></div>`,
-    (el, close) => {
-      let verified = false;
-      el.querySelector("[data-close]").onclick = close;
-
-      el.querySelector("#checkChain").onclick = async (ev) => {
-        const btn = ev.currentTarget;
-        const out = el.querySelector("#chainResult");
-        btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Checking…';
-        try {
-          const b = await api(`${adminDealApi(code)}/balance`);
-          verified = true;
-          out.innerHTML = b.empty
-            ? `<span style="color:var(--success)">Empty — 0 LTC at
-               <code class="chip">${esc(b.address)}</code>. Safe to delete.</span>`
-            : `<span style="color:var(--danger)">Holds ${esc(b.balance_ltc)} LTC in
-               ${b.utxos} output(s) at <code class="chip">${esc(b.address)}</code>.
-               Move it before deleting.</span>`;
-          if (!b.belongs_to_wallet) {
-            out.innerHTML += `<br><span class="muted">This address was not
-              derived from your current wallet seed.</span>`;
-          }
-        } catch (err) {
-          out.innerHTML = `<span style="color:var(--warn)">${esc(err.message)}</span>`;
-        }
-        btn.disabled = false; btn.textContent = "Check on-chain";
-      };
-
-      el.querySelector("#ok").onclick = async (ev) => {
-        const btn = ev.currentTarget;
-        btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Working…';
-        try {
-          const forceBox = el.querySelector("#force");
-          if (holdsFunds && !(forceBox && forceBox.checked)) {
-            throw new Error("Tick 'delete it anyway' to confirm.");
-          }
-          const res = await api(`${adminDealApi(code)}`, {
-            method: "DELETE",
-            body: { purge, force: !!(forceBox && forceBox.checked),
-                    check_chain: verified,
-                    reason: el.querySelector("#reason").value } });
-          toast(`${code} ${res.mode}`, "ok");
-          close(); run(loadDeals);
-        } catch (err) {
-          toast(err.message, "error");
-          btn.disabled = false; btn.textContent = purge ? "Delete forever" : "Archive it";
-        }
-      };
-    });
-}
-
-async function restoreDeal(code) {
-  try {
-    await api(`${adminDealApi(code)}/restore`, { body: {} });
-    toast(code + " restored", "ok");
-    await loadDeals();
-  } catch (err) { toast(err.message, "error"); }
-}
-
-const CLEANUP_STATUSES = ["completed", "refunded", "cancelled", "expired",
-                          "awaiting_partner", "roles", "role_confirm", "tos",
-                          "amount", "awaiting_payment"];
-const FUNDED_CLEANUP_STATUSES = ["funded", "release_confirm", "payout_address",
-                                 "paying", "cancel_requested", "disputed"];
-
-function openCleanup() {
-  modal(`
-    <h2>Bulk delete deals</h2>
-    <p class="muted" style="margin-top:-4px">
-      Only statuses that cannot be holding funds are offered. Every deal is still
-      checked on-chain before it goes.</p>
-    <div style="max-height:190px;overflow:auto;border:1px solid var(--line);
-                border-radius:9px;padding:10px;margin-bottom:12px">
-      ${CLEANUP_STATUSES.map(s => `
-        <label style="display:flex;gap:8px;align-items:center;font-size:14px;padding:3px 0">
-          <input type="checkbox" value="${s}" class="cst" style="width:auto"
-            ${["completed","refunded","cancelled","expired"].includes(s) ? "checked" : ""}>
-          ${statusBadge(s)}</label>`).join("")}
-      ${FUNDED_CLEANUP_STATUSES.map(s => `
-        <label class="cst-funded hidden"
-               style="display:flex;gap:8px;align-items:center;font-size:14px;padding:3px 0">
-          <input type="checkbox" value="${s}" class="cst" style="width:auto">
-          ${statusBadge(s)} <span class="muted">verified empty first</span></label>`).join("")}
-    </div>
-    <label style="display:flex;gap:8px;align-items:center;font-size:14px;margin-bottom:6px">
-      <input type="checkbox" id="purge" style="width:auto"> permanently erase
-      (otherwise archive, which is reversible)</label>
-    <label style="display:flex;gap:8px;align-items:center;font-size:14px;margin-bottom:6px">
-      <input type="checkbox" id="checkChain" style="width:auto"> check each escrow
-      address on-chain first (slower, uses one API call per deal)</label>
-    <label style="display:flex;gap:8px;align-items:center;font-size:14px">
-      <input type="checkbox" id="force" style="width:auto"> also delete deals whose
-      status says they hold funds</label>
-    <div id="preview" class="muted" style="margin-top:12px"></div>
-    <div class="modal-actions"><button class="btn" data-close>Cancel</button>
-      <button class="btn" id="dry">Preview</button>
-      <button class="btn btn-danger hidden" id="go">Delete them</button></div>`,
-    (el, close) => {
-      const chosen = () => [...el.querySelectorAll(".cst:checked")].map(c => c.value);
-      const opts = () => ({
-        statuses: chosen(),
-        purge: el.querySelector("#purge").checked,
-        check_chain: el.querySelector("#checkChain").checked,
-        force: el.querySelector("#force").checked,
-      });
-      el.querySelector("[data-close]").onclick = close;
-
-      el.querySelector("#force").onchange = (ev) => {
-        el.querySelectorAll(".cst-funded").forEach(row =>
-          row.classList.toggle("hidden", !ev.target.checked));
-      };
-
-      el.querySelector("#dry").onclick = async () => {
-        try {
-          const res = await api("/api/admin/deals/cleanup",
-                                { body: { ...opts(), dry_run: true } });
-          el.querySelector("#preview").innerHTML = `
-            <b style="color:var(--text)">${res.would_delete} deal(s)</b> would be
-            ${res.purge ? "permanently erased" : "archived"}.
-            ${res.blocked.length ? `<br><span style="color:var(--warn)">
-              ${res.blocked.length} skipped because they still hold funds:</span>
-              <br>${res.blocked.slice(0, 5).map(b => esc(b.reason)).join("<br>")}` : ""}`;
-          el.querySelector("#go").classList.toggle("hidden", !res.would_delete);
-        } catch (err) { toast(err.message, "error"); }
-      };
-
-      el.querySelector("#go").onclick = async (ev) => {
-        const btn = ev.currentTarget;
-        btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Deleting…';
-        try {
-          const res = await api("/api/admin/deals/cleanup",
-                                { body: { ...opts(), dry_run: false, reason: "bulk cleanup" } });
-          toast(`${res.deleted} deal(s) ${res.purge ? "erased" : "archived"}`
-                + (res.index_reset ? " · address index reset to 0" : ""), "ok");
-          close(); run(loadDeals);
-        } catch (err) {
-          toast(err.message, "error");
-          btn.disabled = false; btn.textContent = "Delete them";
-        }
-      };
-    });
-}
-
-/* ------------------------------------------------------------- users tab */
-async function loadUsers() {
-  const q = document.getElementById("userSearch").value.trim();
-  const { users } = await api("/api/admin/users" + (q ? "?q=" + encodeURIComponent(q) : ""));
-  document.getElementById("userRows").innerHTML = users.length ? users.map(u => `
-    <tr>
-      <td><b>${esc(u.username)}</b>${u.is_admin ? ' <span class="badge blue">staff</span>' : ""}</td>
-      <td class="muted">${esc(u.email)}</td>
-      <td>${u.deals_done}</td>
-      <td>${money(u.volume_usd)}</td>
-      <td>${u.rating ? u.rating + "★" : "—"}</td>
-      <td>${u.open_deals}</td>
-      <td>${u.banned ? '<span class="badge red">suspended</span>' : '<span class="badge green">active</span>'}</td>
-      <td style="white-space:nowrap">${u.is_admin ? "" : `
-        ${u.banned
-          ? `<button class="btn btn-sm" onclick="banUser(${u.id},${jsArg(u.username)},false)">Unban</button>`
-          : `<button class="btn btn-sm btn-danger" onclick="banUser(${u.id},${jsArg(u.username)},true)">Suspend</button>`}
-        <button class="btn btn-sm btn-danger"
-          onclick="deleteUser(${u.id},${jsArg(u.username)})">Delete</button>`}</td>
-    </tr>`).join("") :
-    `<tr><td colspan="8" class="muted" style="padding:20px">No users match.</td></tr>`;
-}
-
-function banUser(id, username, banned) {
-  if (!banned) {
-    run(() => api(`/api/admin/users/${id}/ban`, { body: { banned: false } })
-      .then(() => { toast(username + " reinstated", "ok"); return loadUsers(); }));
+function renderCoins(coins) {
+  if (!coins.length) {
+    $("coins").innerHTML = `<p class="muted small" style="padding:4px 0">No coin has been used in a released or funded deal yet.</p>`;
     return;
   }
-  modal(`
-    <h2>Suspend ${esc(username)}</h2>
-    <p class="muted" style="margin-top:-4px">
-      They are signed out immediately and cannot sign back in. Deals holding
-      coins must be resolved first — the server refuses otherwise.</p>
-    <label class="field"><span>Reason (kept internally)</span>
-      <input type="text" id="reason" placeholder="Scam attempt on AMM-…"></label>
-    <div class="modal-actions"><button class="btn" data-close>Cancel</button>
-      <button class="btn btn-danger" id="ok">Suspend account</button></div>`,
-    (el, close) => {
-      el.querySelector("[data-close]").onclick = close;
-      el.querySelector("#ok").onclick = async () => {
-        try {
-          await api(`/api/admin/users/${id}/ban`, { body: {
-            banned: true, reason: el.querySelector("#reason").value } });
-          toast(username + " suspended", "ok");
-          close(); await loadUsers();
-        } catch (err) { toast(err.message, "error"); }
-      };
-    });
+  const max = Math.max(...coins.map(x => Number(x.volume_usd)), 1);
+  $("coins").innerHTML = `<table class="list"><thead><tr><th>Coin</th><th class="num">Released</th><th>Volume</th><th class="num">Escrow fees</th><th class="num">Token network fees</th><th class="num">Held now</th></tr></thead>
+    <tbody>${coins.map(x => `<tr>
+      <td>${coinCell(x.asset)}</td>
+      <td class="num">${x.deals}</td>
+      <td style="min-width:220px"><div class="meter-row"><span class="meter"><i style="width:${Number(x.volume_usd) ? Math.max(Number(x.volume_usd) / max * 100, 2) : 0}%"></i></span>
+        <span class="mono small">${esc(money(x.volume_usd))}</span></div><div class="tiny muted mono">${esc(x.volume)} ${esc(x.symbol)}</div></td>
+      <td class="num">${Number(x.fee) ? `${esc(x.fee)} <small class="muted">${esc(x.symbol)}</small>` : '<span class="muted">—</span>'}</td>
+      <td class="num">${x.kind === "token" ? (Number(x.network_fee) ? `${esc(x.network_fee)} <small class="muted">${esc(x.symbol)}</small>` : '<span class="muted">—</span>') : '<span class="muted" title="Native coins pay the chain fee from the payout">n/a</span>'}</td>
+      <td class="num">${Number(x.held) ? `${esc(x.held)} <small class="muted">${esc(x.symbol)}</small><div class="tiny muted">${esc(money(x.held_usd))} · ${x.held_deals} deal${x.held_deals === 1 ? "" : "s"}</div>` : '<span class="muted">—</span>'}</td>
+    </tr>`).join("")}</tbody></table>`;
 }
 
-function deleteUser(id, username) {
-  modal(`
-    <h2>Delete ${esc(username)}</h2>
-    <p class="muted" style="margin-top:-4px">
-      Removes the account permanently. It is refused if the user still appears
-      in any deal — suspend them instead so the record stays intact.</p>
-    <label class="field"><span>Reason (for the audit log)</span>
-      <input type="text" id="reason" placeholder="test account"></label>
-    <div class="modal-actions"><button class="btn" data-close>Cancel</button>
-      <button class="btn btn-danger" id="ok">Delete account</button></div>`,
-    (el, close) => {
-      el.querySelector("[data-close]").onclick = close;
-      el.querySelector("#ok").onclick = async (ev) => {
-        const btn = ev.currentTarget;
-        btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Deleting…';
-        try {
-          await api(`/api/admin/users/${id}`, {
-            method: "DELETE", body: { reason: el.querySelector("#reason").value } });
-          toast(username + " deleted", "ok");
-          close(); await loadUsers();
-        } catch (err) {
-          toast(err.message, "error");
-          btn.disabled = false; btn.textContent = "Delete account";
-        }
-      };
-    });
+function renderHealth(o) {
+  const w = o.worker;
+  const rows = [
+    ["Watcher", w.alive ? `<span class="badge green">running</span>` : `<span class="badge red">offline</span>`,
+     w.at ? `heartbeat ${fmtAgo(w.at)}${w.leader ? " · active watcher" : ""}` : "no heartbeat yet"],
+    ["Network", `<span class="badge ${o.network === "mainnet" ? "green" : "amber"}">${esc(o.network)}</span>`, o.mock ? "⚠️ mock chains — nothing real moves" : "real chains"],
+  ];
+  const assets = Object.values(ASSETS);
+  const health = o.health || {};
+  const calls = o.api_calls || [];
+  $("health").innerHTML = rows.map(([k, v, note]) => `<div class="kv"><span>${k}</span><span class="row" style="gap:8px">${v}<span class="tiny muted">${esc(note)}</span></span></div>`).join("")
+    + `<div class="coin-health">${assets.map(a => {
+        const h = health[a.id];
+        const [tone, text] = !h ? ["", "not checked yet"] : h.blocked ? ["red", "blocked"] : h.ok ? ["green", "ok"] : ["amber", "warnings"];
+        return `<div class="row" style="gap:8px;flex-wrap:nowrap" title="${esc(h && h.problems ? h.problems.join("; ") : "")}">${coinIcon(a, "sm")}<span class="small" style="flex:1">${esc(a.label)}</span><span class="badge ${tone}">${text}</span></div>`;
+      }).join("")}</div>
+    <div class="api-calls"><div class="small" style="margin-bottom:6px"><b>API requests</b> <span class="tiny muted">what watching payments costs against your providers' quotas</span></div>
+      ${calls.length ? `<table class="list compact"><thead><tr><th>Provider</th><th class="num">Last hour</th><th class="num">Since start</th></tr></thead><tbody>
+        ${calls.map(c => `<tr><td class="small">${esc(clientLabel(c.client))}</td><td class="num">${c.hour.toLocaleString()}</td><td class="num">${c.total.toLocaleString()}</td></tr>`).join("")}</tbody></table>`
+        : '<p class="tiny muted">No outbound requests yet.</p>'}</div>`;
 }
 
-function openUserCleanup() {
-  modal(`
-    <h2>Bulk delete accounts</h2>
-    <p class="muted" style="margin-top:-4px">
-      Deletes every account that appears in no deal at all. Moderators, your own
-      account, and anyone still attached to a deal are always skipped.</p>
-    <label class="field"><span>Limit to names or emails containing (optional)</span>
-      <input type="text" id="pattern" placeholder="example.com"></label>
-    <div id="upreview" class="muted"></div>
-    <div class="modal-actions"><button class="btn" data-close>Cancel</button>
-      <button class="btn" id="dry">Preview</button>
-      <button class="btn btn-danger hidden" id="go">Delete them</button></div>`,
-    (el, close) => {
-      const opts = () => ({ pattern: el.querySelector("#pattern").value.trim() });
-      el.querySelector("[data-close]").onclick = close;
+const CLIENT_LABELS = { prices: "Price feeds (CoinGecko, Coinbase, Kraken)", "ltc.esplora": "Litecoin — litecoinspace.org",
+  "ltc.blockcypher": "Litecoin — BlockCypher", "ltc.blockchair": "Litecoin — Blockchair", "rpc.ethereum": "Ethereum RPC",
+  "rpc.polygon": "Polygon RPC", "rpc.bsc": "BNB Smart Chain RPC", "rpc.solana": "Solana RPC", mail: "Email" };
 
-      el.querySelector("#dry").onclick = async () => {
-        try {
-          const res = await api("/api/admin/users/cleanup",
-                                { body: { ...opts(), dry_run: true } });
-          el.querySelector("#upreview").innerHTML = `
-            <b style="color:var(--text)">${res.would_delete} account(s)</b> would be deleted.
-            ${res.eligible.length ? `<br>${res.eligible.slice(0, 8)
-                .map(u => esc(u.username)).join(", ")}${
-                res.eligible.length > 8 ? ` +${res.eligible.length - 8} more` : ""}` : ""}
-            ${res.blocked.length ? `<br><span style="color:var(--warn)">
-              ${res.blocked.length} skipped (in a deal, moderator, or you).</span>` : ""}`;
-          el.querySelector("#go").classList.toggle("hidden", !res.would_delete);
-        } catch (err) { toast(err.message, "error"); }
-      };
-
-      el.querySelector("#go").onclick = async (ev) => {
-        const btn = ev.currentTarget;
-        btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Deleting…';
-        try {
-          const res = await api("/api/admin/users/cleanup", { body: {
-            ...opts(), dry_run: false, reason: "bulk cleanup" } });
-          toast(`${res.deleted} account(s) deleted`, "ok");
-          close(); await loadUsers();
-        } catch (err) {
-          toast(err.message, "error");
-          btn.disabled = false; btn.textContent = "Delete them";
-        }
-      };
-    });
+function clientLabel(name) {
+  return CLIENT_LABELS[name] || name;
 }
 
-/* ------------------------------------------------------------ wallet tab */
-let ADDRESSES = [];
+async function loadGas(button) {
+  const data = await busy(button, () => api("/api/admin/gas"), "Checking…");
+  if (!data) return;
+  S.gas = data.wallets;
+  renderGas(S.gas);
+  if (S.overview) renderAttention(S.overview);
+}
 
-async function loadAddresses() {
-  const data = await api("/api/admin/wallet/addresses");
-  ADDRESSES = data.addresses;
-  const notice = document.getElementById("keyNotice");
-  notice.innerHTML = data.keys_exposed
-    ? `<b>Key export is ON.</b> Anyone who reaches this page with your session
-       can take every deal's coins. Each reveal is written to the audit log with
-       your name and IP. Turn it off with <code>WALLET_EXPOSE_KEYS=false</code>
-       when you are done.`
-    : `<b>Key export is off.</b> Addresses are shown, private keys are not.
-       To enable it, set <code>WALLET_EXPOSE_KEYS=true</code> in <code>.env</code>
-       and restart — or keep it off and use
-       <code>tools/wallet_tool.py key &lt;DEAL&gt; --private</code> in a terminal,
-       which never puts a key in a browser.`;
+function renderGas(list) {
+  $("gas").innerHTML = list.length ? `<div class="stack">${list.map(g => `
+    <div class="gas-row">
+      <div class="row" style="gap:8px;flex-wrap:nowrap">${netIcon(g.network)}
+        <b>${esc(g.name)}</b>${!g.used_by_tokens ? '<span class="badge plain">no token payouts</span>' : g.error ? '<span class="badge amber">unreachable</span>' : g.low ? '<span class="badge amber">low</span>' : '<span class="badge green">ok</span>'}</div>
+      <div class="mono" style="font-size:15px">${g.balance !== null ? `${esc(g.balance)} ${esc(g.symbol)}` : "—"} <span class="tiny muted">min ${esc(g.minimum)}</span></div>
+      ${g.address ? `<div class="row small" style="gap:6px"><code class="chip">${esc(shortAddr(g.address, 8))}</code>
+        <button class="btn btn-ghost btn-sm" type="button" data-copy="${esc(g.address)}" data-copy-label="Gas wallet address copied" aria-label="Copy ${esc(g.name)} gas wallet address">${icon("copy", "sm")}</button>${explorerLink(g.explorer)}</div>` : ""}
+      ${g.error ? `<div class="tiny warn-text">${esc(g.error)}</div>` : ""}
+    </div>`).join("")}</div>
+    <p class="tiny muted" style="margin-top:10px">Top up by sending the native coin to the address shown. The flat token network fee on each payout flows back to your fee address to cover it.</p>`
+    : `<p class="small muted">No EVM coin is enabled, so there is no gas wallet.</p>`;
+}
+
+/* ================================================================= cases == */
+async function loadCases() {
+  $("caseList").innerHTML = `<div class="skel" style="height:110px"></div><div class="skel" style="height:110px"></div>`;
+  const { disputes } = await api("/api/admin/disputes");
+  stamp();
+  setCount("cases", disputes.length);
+  $("caseList").innerHTML = disputes.length ? disputes.map(d => `
+    <article class="card case-card">
+      <div class="row between" style="align-items:flex-start">
+        <div class="stack-tight" style="min-width:0;flex:1">
+          <div class="row" style="gap:8px">${dealLink(d.code)} ${statusBadge(d.status)} ${d.late ? '<span class="badge red">late payment</span>' : ""}
+            <span class="small muted">⏳ waiting ${esc(fmtAgo(Date.now() / 1000 - d.opened_ago).replace(" ago", ""))}</span></div>
+          <div class="row" style="gap:10px">${coinCell(d.asset)}<b class="mono">${money(d.amount_usd)}</b>
+            ${d.held ? `<span class="small muted">🔒 ${esc(d.held)} ${esc(d.symbol)} held</span>` : ""}
+            ${d.evidence ? `<span class="small muted">📎 ${d.evidence} file${d.evidence === 1 ? "" : "s"}</span>` : ""}
+            ${d.notes ? `<span class="small muted">📝 ${d.notes} note${d.notes === 1 ? "" : "s"}</span>` : ""}</div>
+          <div class="small">Buyer ${userLink(d.sender)} · Seller ${userLink(d.receiver)}</div>
+          ${d.reason ? `<blockquote class="reason">${esc(d.reason)}</blockquote>` : ""}
+        </div>
+        <button class="btn btn-primary" type="button" data-open-deal="${esc(d.code)}">Open case ${icon("arrow-right")}</button>
+      </div>
+    </article>`).join("")
+    : `<div class="card empty"><div class="ico">${icon("check-circle")}</div><h3>No open cases</h3><p class="muted">Nothing is waiting for a moderator right now. ✅</p></div>`;
+}
+
+/* ================================================================= deals == */
+function initDealFilters() {
+  $("dealStatus").innerHTML = `<option value="">All statuses</option>` +
+    Object.entries(STATUS).map(([k, [label]]) => `<option value="${k}">${esc(label)}</option>`).join("");
+  $("dealAsset").innerHTML = `<option value="">All coins</option>` +
+    Object.values(ASSETS).map(a => `<option value="${esc(a.id)}">${esc(a.label)}</option>`).join("");
+}
+
+async function loadDeals() {
+  $("dealRows").innerHTML = loadingRow(8);
+  const params = new URLSearchParams();
+  if ($("dealSearch").value.trim()) params.set("q", $("dealSearch").value.trim());
+  if ($("dealStatus").value) params.set("status", $("dealStatus").value);
+  if ($("dealAsset").value) params.set("asset", $("dealAsset").value);
+  if ($("dealArchived").checked) params.set("archived", "1");
+  const { deals } = await api("/api/admin/deals?" + params);
+  stamp();
+  $("dealRows").innerHTML = deals.length ? deals.map(d => `
+    <tr class="${d.archived ? "dim-row" : ""}">
+      <td>${dealLink(d.code)}${d.archived ? ' <span class="badge plain">archived</span>' : ""}</td>
+      <td>${coinCell(d.asset)}</td>
+      <td>${d.sender ? `<span class="mention">@${esc(d.sender)}</span>` : '<span class="muted">—</span>'}</td>
+      <td>${d.receiver ? `<span class="mention">@${esc(d.receiver)}</span>` : '<span class="muted">—</span>'}</td>
+      <td class="num">${d.amount_usd ? money(d.amount_usd) : "—"}${d.amount ? `<div class="tiny muted">${esc(d.amount)} ${esc(d.symbol)}</div>` : ""}</td>
+      <td class="num">${d.received ? `${esc(d.received)} <small class="muted">${esc(d.symbol)}</small>` : '<span class="muted">—</span>'}</td>
+      <td>${statusBadge(d.status)}</td>
+      <td class="small muted" title="${esc(new Date(d.updated_at * 1000).toLocaleString())}">${esc(fmtAgo(d.updated_at))}</td>
+    </tr>`).join("") : emptyRow(8, "No deals match.");
+}
+
+/* ================================================================= users == */
+async function loadUsers() {
+  $("userRows").innerHTML = loadingRow(9);
+  const q = $("userSearch").value.trim();
+  const { users } = await api("/api/admin/users" + (q ? "?q=" + encodeURIComponent(q) : ""));
+  stamp();
+  $("userRows").innerHTML = users.length ? users.map(u => `
+    <tr>
+      <td>${userLink(u)}${u.is_admin ? ' <span class="badge blue">staff</span>' : ""}</td>
+      <td class="small muted">${esc(u.email)}</td>
+      <td class="num">${u.deals_done}</td>
+      <td class="num">${money(u.volume_usd)}</td>
+      <td>${u.rating ? `${u.rating}★` : '<span class="muted">—</span>'}</td>
+      <td class="num">${u.open_deals}</td>
+      <td class="small muted">${esc(fmtDate(u.joined))}</td>
+      <td class="small muted">${esc(fmtAgo(u.last_seen))}</td>
+      <td>${u.banned ? `<span class="badge red" title="${esc(u.banned_reason || "")}">suspended</span>` : '<span class="badge green">active</span>'}</td>
+    </tr>`).join("") : emptyRow(9, "No users match.");
+}
+
+/* =============================================================== payouts == */
+const JOB_TONE = { queued: "blue", running: "cyan pulse", done: "green", attention: "amber", failed: "red" };
+const JOB_LABEL = { queued: "Queued", running: "Running", done: "Done", attention: "Needs attention", failed: "Failed" };
+
+async function loadJobs() {
+  $("jobRows").innerHTML = loadingRow(9);
+  const { jobs } = await api("/api/admin/payouts" + (S.jobState ? "?state=" + S.jobState : ""));
+  stamp();
+  if (!S.jobState) setCount("payouts", jobs.filter(j => j.state === "attention" || j.state === "failed").length);
+  $("jobRows").innerHTML = jobs.length ? jobs.map(j => `
+    <tr>
+      <td class="num">${j.id}</td>
+      <td>${dealLink(j.code)}</td>
+      <td class="small">${esc(j.kind)}</td>
+      <td>${coinCell(j.asset)}</td>
+      <td><span class="badge ${JOB_TONE[j.state] || ""}">${esc(JOB_LABEL[j.state] || j.state)}</span>
+        ${j.last_error ? `<div class="tiny muted clamp" title="${esc(j.last_error)}">${esc(j.last_error)}</div>` : ""}</td>
+      <td>${(j.txs || []).length ? j.txs.map(t => `<div class="tiny">${esc(t.purpose)} · ${esc(t.status)} · ${txLinkShort(t.url, t.txid)}</div>`).join("") : '<span class="muted small">none yet</span>'}</td>
+      <td class="num">${j.attempts}</td>
+      <td class="small muted">${esc(fmtAgo(j.updated_at))}</td>
+      <td>${j.state === "attention" || j.state === "failed" ? `<button class="btn btn-sm" type="button" data-retry="${j.id}">${icon("refresh", "sm")} Retry</button>` : ""}</td>
+    </tr>`).join("") : emptyRow(9, S.jobState ? "No payouts in this state." : "No payouts yet.");
+}
+
+async function retryJob(id, button) {
+  const ok = await confirmDialog({ title: `Retry payout #${id}?`, emoji: "🔁", ok: "Retry now",
+    body: "The payout continues from its last recorded step. Transactions already broadcast are checked, never sent twice." });
+  if (!ok) return;
+  const done = await busy(button, () => api(`/api/admin/payouts/${id}/retry`, { body: {} }), "Retrying…");
+  if (done) { toast(`Payout #${id} queued again`, "ok"); refreshCounts(); run(loadJobs); }
+}
+
+/* =============================================================== wallets == */
+async function loadWallets() {
+  const [w, a] = await Promise.all([api("/api/admin/wallet"), api("/api/admin/wallet/addresses")]);
+  S.wallet = w;
+  S.addresses = a.addresses;
+  stamp();
+  const NAMES = { litecoin: "Litecoin", evm: "EVM chains", solana: "Solana" };
+  $("families").innerHTML = w.families.map(f => `
+    <section class="card">
+      <div class="card-head between"><h3>${esc(NAMES[f.family] || f.family)}</h3>
+        ${f.configured ? '<span class="badge green">wallet set</span>' : '<span class="badge red">no wallet</span>'}</div>
+      <div class="stack-tight">${f.assets.map(x => `<div class="row" style="gap:8px;flex-wrap:nowrap">${coinIcon(assetOf(x.id), "sm")}<span class="small" style="flex:1">${esc(x.label)}</span>
+        ${x.enabled ? '<span class="badge green">on</span>' : `<span class="badge plain" title="${esc(x.reason || "")}">off</span>`}</div>`).join("")}</div>
+      <div class="kv" style="margin-top:12px"><span>Fee address</span>${f.fee_address
+        ? `<span class="row" style="gap:4px"><code class="chip">${esc(shortAddr(f.fee_address, 6))}</code><button class="btn btn-ghost btn-sm" type="button" data-copy="${esc(f.fee_address)}" aria-label="Copy fee address">${icon("copy", "sm")}</button></span>`
+        : '<span class="small muted" title="Set FEE_ADDRESS_… in .env">not set — no fees charged</span>'}</div>
+      ${f.family === "litecoin" && w.xpub ? `<div class="kv"><span>Derivation</span><code class="small">${esc(w.path)}/0/n</code></div>
+        <div class="kv"><span>Providers</span><span class="small">${esc(w.provider)}</span></div>
+        <details class="small" style="margin-top:8px"><summary>Account xpub (watch-only)</summary><div class="copy-field" style="margin-top:6px"><code class="small">${esc(w.xpub)}</code>
+          <button class="btn btn-ghost btn-sm" type="button" data-copy="${esc(w.xpub)}" aria-label="Copy xpub">${icon("copy", "sm")}</button></div></details>` : ""}
+    </section>`).join("");
+  $("keyNotice").innerHTML = w.keys_exposed
+    ? `<div class="alert bad"><span class="emoji" aria-hidden="true">⚠️</span><div><b>Private key export is ON.</b> Anyone with this session can take every deal's coins. Each reveal is audited with your name and IP. Turn it off with <code>WALLET_EXPOSE_KEYS=false</code> when you are done.</div></div>`
+    : `<div class="alert info">${icon("lock")}<div><b>Private key export is off.</b> Addresses are shown, keys are not. For a one-off key use <code>tools/wallet_tool.py key &lt;DEAL&gt; --private</code> on the server — it never puts a key in a browser.</div></div>`;
   renderAddresses();
 }
 
 function renderAddresses() {
-  const term = document.getElementById("addrSearch").value.trim().toLowerCase();
-  const rows = ADDRESSES.filter(a => !term
-    || (a.address || "").toLowerCase().includes(term)
-    || (a.code || "").toLowerCase().includes(term)
-    || String(a.index) === term);
-
-  document.getElementById("addrRows").innerHTML = rows.length ? rows.map(a => `
-    <tr${a.archived ? ' style="opacity:.6"' : ""}>
-      <td><b>${a.index}</b></td>
-      <td class="muted mono" style="font-size:12px">${esc(a.path)}</td>
-      <td>
-        <code class="chip">${esc(a.address || a.derived)}</code>
-        ${!a.matches_wallet ? '<div class="badge red" style="margin-top:5px">seed mismatch</div>' : ""}
-      </td>
-      <td>${a.code ? `<a href="/deal/${esc(a.code)}"><code class="chip">${esc(a.code)}</code></a>`
-                   : '<span class="muted">no deal</span>'}</td>
+  const term = $("addrSearch").value.trim().toLowerCase();
+  const family = $("addrFamily").value;
+  const rows = S.addresses.filter(a => (!family || a.family === family) && (!term
+    || (a.address || "").toLowerCase().includes(term) || (a.code || "").toLowerCase().includes(term)
+    || String(a.index) === term));
+  const exposed = S.wallet && S.wallet.keys_exposed;
+  $("addrRows").innerHTML = rows.length ? rows.slice(0, 500).map(a => `
+    <tr class="${a.archived ? "dim-row" : ""}">
+      <td>${coinCell(a.asset)}</td>
+      <td class="num">${a.index}</td>
+      <td><span class="row" style="gap:4px;flex-wrap:nowrap"><code class="chip" title="${esc(a.path)}">${esc(shortAddr(a.address || a.derived, 8))}</code>
+        <button class="btn btn-ghost btn-sm" type="button" data-copy="${esc(a.address || a.derived)}" aria-label="Copy address">${icon("copy", "sm")}</button>${explorerLink(a.explorer, "")}</span>
+        ${!a.matches_wallet ? '<span class="badge red">not from this seed</span>' : ""}</td>
+      <td>${a.code ? dealLink(a.code) : '<span class="muted small">no deal</span>'}</td>
       <td>${statusBadge(a.status)}</td>
-      <td id="bal-${a.index}"><button class="btn btn-sm"
-            onclick="checkBalance(${a.index})">Check</button></td>
-      <td style="white-space:nowrap">
-        <button class="btn btn-sm" data-copy="${esc(a.address || a.derived)}">Copy</button>
-        <button class="btn btn-sm btn-danger" onclick="revealKey(${a.index})">Private key</button>
-      </td>
-    </tr>`).join("") :
-    `<tr><td colspan="7" class="muted" style="padding:20px">No addresses yet.</td></tr>`;
+      <td data-bal-cell="${esc(a.family)}:${a.index}"><button class="btn btn-sm" type="button" data-balance="${esc(a.code || "")}" data-family="${esc(a.family)}" data-index="${a.index}">Check</button></td>
+      <td>${exposed ? `<button class="btn btn-sm btn-danger" type="button" data-reveal="${esc(a.family)}" data-index="${a.index}">${icon("key", "sm")} Key</button>` : ""}</td>
+    </tr>`).join("") : emptyRow(7, "No addresses issued yet.");
 }
 
-document.getElementById("addrSearch").addEventListener("input", renderAddresses);
-
-async function checkBalance(index) {
-  const cell = document.getElementById("bal-" + index);
-  cell.innerHTML = '<span class="spin"></span>';
+async function checkAddress(btn) {
+  const cell = btn.closest("td");
+  cell.innerHTML = '<span class="spin" aria-label="Checking"></span>';
   try {
-    const b = await api(`/api/admin/wallet/balance/${index}`);
-    cell.innerHTML = Number(b.balance_litoshi) > 0
-      ? `<b>${esc(b.balance_ltc)}</b> <span class="muted">LTC</span>`
-      : `<span class="muted">empty</span>`;
+    const code = btn.dataset.balance;
+    const b = code ? await api(`${dealApi(code)}/balance`)
+                   : await api(`/api/admin/wallet/balance/${btn.dataset.index}?family=${encodeURIComponent(btn.dataset.family)}`);
+    cell.innerHTML = Number(b.balance) > 0 ? `<b class="mono">${esc(b.balance)}</b> <small class="muted">${esc(b.symbol)}</small>` : '<span class="muted small">empty</span>';
   } catch (err) {
-    cell.innerHTML = `<span class="muted" title="${esc(err.message)}">unavailable</span>`;
+    cell.innerHTML = `<span class="small warn-text" title="${esc(err.message)}">unavailable</span>`;
   }
 }
 
-function revealKey(index) {
-  const entry = ADDRESSES.find(a => a.index === index) || {};
-  modal(`
-    <h2>Reveal private key</h2>
-    <div class="warnbox" style="margin-bottom:16px">
-      This key alone can spend everything at
-      <code>${esc(entry.address || "")}</code>. It cannot be changed or revoked —
-      the only way to undo a leak is to move the coins. Reveal it only on a
-      machine you trust, and never paste it into a chat or a website.
-    </div>
-    <div class="muted" style="margin-bottom:14px">
-      Derivation <code>${esc(entry.path || "")}</code>
-      ${entry.code ? `· deal <code>${esc(entry.code)}</code>` : ""}<br>
-      This reveal is recorded in the audit log with your name and IP address.
-    </div>
-    <div id="keyOut"></div>
-    <div class="modal-actions">
-      <button class="btn" data-close>Cancel</button>
-      <button class="btn btn-danger" id="ok">Show the key</button>
-    </div>`, (el, close) => {
-    el.querySelector("[data-close]").onclick = close;
-    el.querySelector("#ok").onclick = async (ev) => {
-      const btn = ev.currentTarget;
-      btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Revealing…';
-      try {
-        const res = await api("/api/admin/wallet/key", { body: { index } });
-        btn.remove();
-        el.querySelector("#keyOut").innerHTML = `
-          <label class="field"><span>Private key (WIF)</span>
-            <input type="text" readonly id="wif" value="${esc(res.wif)}"
-                   style="font-family:var(--mono);font-size:13px"></label>
-          <div class="row" style="gap:8px;margin-top:-6px">
-            <button class="btn btn-sm" data-copy="${esc(res.wif)}">Copy key</button>
-            <span class="muted" id="wifTimer">hides in 60s</span>
-          </div>`;
-        el.querySelector("#wif").select();
-        let left = 60;
-        const timer = setInterval(() => {
-          left -= 1;
-          const label = el.querySelector("#wifTimer");
-          if (!label) return clearInterval(timer);
-          label.textContent = `hides in ${left}s`;
-          if (left <= 0) { clearInterval(timer); close(); toast("Key hidden again"); }
-        }, 1000);
-      } catch (err) {
-        toast(err.message, "error");
-        btn.disabled = false; btn.textContent = "Show the key";
-      }
-    };
+async function revealKey(family, index) {
+  const entry = S.addresses.find(a => a.family === family && a.index === index) || {};
+  await modal({
+    title: "🔑 Reveal private key", wide: true,
+    html: `<div class="alert bad"><span class="emoji" aria-hidden="true">⚠️</span><div>This key alone can spend everything at <code>${esc(entry.address || "")}</code>.
+        It cannot be revoked — the only fix for a leak is moving the coins. Reveal it only on a machine you trust; never paste it into a chat or website.</div></div>
+      <p class="small muted" style="margin-top:12px">${esc(family)} · derivation <code>${esc(entry.path || "")}</code>${entry.code ? ` · deal <code>${esc(entry.code)}</code>` : ""}. This reveal is written to the audit log with your name and IP.</p>
+      <div id="keyOut"></div>`,
+    actions: [{ label: "Close", value: null, style: "btn-ghost" }, { label: "Show the key", value: 1, style: "btn-danger", submit: true }],
+    onSubmit: async root => {
+      const res = await api("/api/admin/wallet/key", { body: { family, index } });
+      const out = root.querySelector("#keyOut");
+      out.innerHTML = `<label class="field"><span>Private key</span><input class="mono" readonly id="pk" value="${esc(res.private_key)}"></label>
+        <div class="row"><button class="btn btn-sm" type="button" data-copy="${esc(res.private_key)}" data-copy-label="Key copied">${icon("copy", "sm")} Copy key</button><span class="small muted" id="pkTimer">hides in 60s</span></div>`;
+      root.querySelector(".modal-actions [data-i='1']").remove();
+      let left = 60;
+      const timer = setInterval(() => {
+        left -= 1;
+        const label = root.querySelector("#pkTimer");
+        if (!label || !root.isConnected) return clearInterval(timer);
+        label.textContent = `hides in ${left}s`;
+        if (left <= 0) { clearInterval(timer); out.innerHTML = '<p class="small muted">Key hidden again.</p>'; }
+      }, 1000);
+      return false;                       // keep the dialog open
+    },
   });
 }
 
-/* ---------------------------------------------------------- database tab */
-async function loadTable(page) {
-  dbPage = page || dbPage;
-  const table = document.getElementById("dbTable").value;
-  const q = document.getElementById("dbSearch").value.trim();
-  const data = await api(`/api/admin/db/${table}?page=${dbPage}`
-                         + (q ? "&q=" + encodeURIComponent(q) : ""));
-  const head = document.getElementById("dbHead");
-  const body = document.getElementById("dbRows");
+/* ============================================================== settings == */
+async function loadSettings() {
+  const s = await api("/api/admin/settings");
+  S.settings = s;
+  stamp();
+  $("feeFields").innerHTML = s.assets.map(a => `
+    <label class="setting-row"><span class="row" style="gap:8px;flex-wrap:nowrap">${coinIcon(assetOf(a.id), "sm")}<span>${esc(a.label)}${a.enabled ? "" : ' <span class="badge plain">off</span>'}</span></span>
+      <span class="input-group suffix"><input class="input" type="number" min="0" max="20" step="0.01" inputmode="decimal"
+        data-setting="fee_percent.${esc(a.id)}" data-current="${esc(a.fee_percent)}" value="${esc(a.fee_percent)}" placeholder="${esc(a.default)}"
+        aria-label="Escrow fee for ${esc(a.label)} in percent"><span class="suffix-text">%</span></span>
+      <span class="tiny muted">default ${esc(a.default)}%</span></label>`).join("");
+  $("confFields").innerHTML = s.networks.map(n => `
+    <label class="setting-row"><span>${esc(n.name)}</span>
+      <input class="input" type="number" min="1" max="500" step="1" inputmode="numeric"
+        data-setting="confirmations.${esc(n.id)}" data-current="${n.confirmations}" value="${n.confirmations}" placeholder="${n.default}"
+        aria-label="Confirmations required on ${esc(n.name)}">
+      <span class="tiny muted">default ${n.default}</span></label>`).join("");
+}
 
+async function saveSettings(form) {
+  const changes = {};
+  const lines = [];
+  form.querySelectorAll("[data-setting]").forEach(input => {
+    const value = input.value.trim();
+    if (value === input.dataset.current) return;
+    changes[input.dataset.setting] = value === "" ? null : value;
+    const [kind, target] = input.dataset.setting.split(".");
+    const net = ((S.settings && S.settings.networks) || []).find(n => n.id === target);
+    const name = kind === "fee_percent" ? `${assetOf(target).label} escrow fee` : `${net ? net.name : target} confirmations`;
+    lines.push(`<li><b>${esc(name)}</b>: ${esc(input.dataset.current)} → ${value === "" ? "default" : esc(value)}${kind === "fee_percent" && value !== "" ? "%" : ""}</li>`);
+  });
+  if (!lines.length) { toast("Nothing changed.", ""); return; }
+  const ok = await confirmDialog({ title: "Save these settings?", emoji: "⚙️", ok: "Save",
+    body: `<ul style="margin:0;padding-left:18px">${lines.join("")}</ul><p class="small muted" style="margin-top:10px">They apply to invoices issued from now on. Each change is written to the audit log.</p>` });
+  if (!ok) return;
+  const saved = await busy(form.querySelector("button[type=submit]"), () => api("/api/admin/settings", { body: { changes } }), "Saving…");
+  if (saved) { toast("Settings saved ✓", "ok"); run(loadSettings); }
+}
+
+/* ================================================================= audit == */
+async function loadAudit() {
+  $("auditRows").innerHTML = loadingRow(6);
+  const { audit } = await api("/api/admin/audit");
+  S.audit = audit;
+  stamp();
+  renderAudit();
+}
+
+function renderAudit() {
+  const term = $("auditSearch").value.trim().toLowerCase();
+  const rows = S.audit.filter(a => !term || [a.moderator, a.action, a.target_type, a.target_id, a.detail]
+    .some(v => String(v || "").toLowerCase().includes(term)));
+  $("auditRows").innerHTML = rows.length ? rows.map(a => `
+    <tr>
+      <td class="small muted" title="${esc(new Date(a.created_at * 1000).toLocaleString())}">${esc(fmtAgo(a.created_at))}</td>
+      <td>${esc(a.moderator)}</td>
+      <td><code class="chip">${esc(a.action)}</code></td>
+      <td class="small">${a.target_type === "deal" ? dealLink(a.target_id) : `${esc(a.target_type)} <span class="mono">${esc(a.target_id)}</span>`}</td>
+      <td class="small muted wrap-text">${esc(a.detail)}</td>
+      <td class="tiny muted mono">${esc(a.ip || "")}</td>
+    </tr>`).join("") : emptyRow(6, "Nothing logged yet.");
+}
+
+/* ================================================================== data == */
+async function loadTable(page) {
+  S.dbPage = Math.max(1, page || S.dbPage);
+  const table = $("dbTable").value;
+  const q = $("dbSearch").value.trim();
+  $("dbRows").innerHTML = loadingRow(6);
+  const data = await api(`/api/admin/db/${table}?page=${S.dbPage}` + (q ? "&q=" + encodeURIComponent(q) : ""));
+  S.dbPages = data.pages;
+  stamp();
   if (!data.rows.length) {
-    head.innerHTML = "";
-    body.innerHTML = `<tr><td class="muted" style="padding:20px">No rows.</td></tr>`;
+    $("dbHead").innerHTML = "";
+    $("dbRows").innerHTML = emptyRow(1, "No rows.");
   } else {
-    head.innerHTML = "<tr>" + data.columns.map(c =>
-      `<th>${esc(c.replace(/_/g, " "))}</th>`).join("") + "</tr>";
-    body.innerHTML = data.rows.map(row => "<tr>" + data.columns.map(c =>
-      `<td class="wrap">${formatCell(c, row[c])}</td>`).join("") + "</tr>").join("");
+    $("dbHead").innerHTML = "<tr>" + data.columns.map(c => `<th>${esc(c.replace(/_/g, " "))}</th>`).join("") + "</tr>";
+    $("dbRows").innerHTML = data.rows.map(row => "<tr>" + data.columns.map(c => `<td class="wrap-text">${formatCell(c, row[c])}</td>`).join("") + "</tr>").join("");
   }
-  document.getElementById("dbCount").textContent =
-    `${data.total} row(s) · page ${data.page} of ${data.pages}`;
-  document.getElementById("dbPrev").disabled = data.page <= 1;
-  document.getElementById("dbNext").disabled = data.page >= data.pages;
+  $("dbCount").textContent = `${data.total.toLocaleString()} row(s) · page ${data.page} of ${data.pages}`;
+  document.querySelector('[data-db-page="-1"]').disabled = data.page <= 1;
+  document.querySelector('[data-db-page="1"]').disabled = data.page >= data.pages;
 }
 
 function formatCell(column, value) {
   if (value === null || value === undefined || value === "") return '<span class="muted">—</span>';
-  if (/(_at|_ago)$/.test(column) && typeof value === "number" && value > 1e9) {
-    return `<span title="${new Date(value * 1000).toISOString()}">${fmtAgo(value)}</span>`;
+  if (/_at$/.test(column) && typeof value === "number" && value > 1e9) {
+    return `<span title="${esc(new Date(value * 1000).toISOString())}">${esc(fmtAgo(value))}</span>`;
   }
-  if (column === "code") return `<a href="/deal/${esc(value)}"><code class="chip">${esc(value)}</code></a>`;
+  if (column === "code" || column === "deal") return dealLink(value);
   if (column === "status") return statusBadge(value);
-  if (/litoshi|fee$/.test(column) && typeof value === "number") {
-    return (value / 1e8).toFixed(8) + " LTC";
-  }
-  if (column === "banned" || column === "is_admin" || column === "staff") {
-    return value ? "yes" : "no";
-  }
+  if (/_cents$/.test(column) && typeof value === "number") return money(value / 100);
+  if (["banned", "is_admin", "staff"].includes(column)) return value ? "yes" : "no";
   const text = String(value);
   return esc(text.length > 160 ? text.slice(0, 160) + "…" : text);
 }
 
-document.getElementById("dbPrev").onclick = () => run(() => loadTable(dbPage - 1));
-document.getElementById("dbNext").onclick = () => run(() => loadTable(dbPage + 1));
-document.getElementById("dbTable").onchange = () => run(() => loadTable(1));
-
-function exportTable() {
-  const table = document.getElementById("dbTable").value;
-  const q = document.getElementById("dbSearch").value.trim();
-  location.href = `/api/admin/db/${table}/export.csv` + (q ? "?q=" + encodeURIComponent(q) : "");
+/* ============================================================= case view == */
+async function loadCase(code) {
+  const data = await api(`${dealApi(code)}/case`);
+  const d = data.deal;
+  const a = d.asset || assetOf("");
+  stamp();
+  const person = (u, role) => u ? `
+    <div class="party-card">
+      <div class="row between"><span>${userLink(u)} <span class="small muted">${role}</span></span>${u.banned ? '<span class="badge red">suspended</span>' : ""}</div>
+      <div class="small muted">${esc(u.email)}</div>
+      <div class="small">${u.deals_done} completed · ${u.rating ? u.rating + "★" : "no rating"} · joined ${esc(fmtDate(u.joined))}</div>
+      <div class="tiny muted">last active ${esc(fmtAgo(u.last_seen))}</div>
+    </div>` : `<div class="party-card muted small">No ${role} yet.</div>`;
+  const deposits = data.deposits.length ? data.deposits.map(x => `
+    <div class="dep-row">
+      <div class="row between"><b class="mono">${esc(x.amount)} ${esc(x.raw_units ? "units" : x.symbol)}</b>
+        <span class="row" style="gap:6px">${x.wrong_asset ? '<span class="badge red">wrong token</span>' : ""}${x.other_network ? `<span class="badge amber">on ${esc(x.network)}</span>` : ""}<span class="badge plain">${esc(x.status)}</span></span></div>
+      <div class="tiny muted">${x.confirmations} conf · ${txLinkShort(x.url, x.txid)}${x.token ? ` · token ${x.token_url ? `<a href="${esc(x.token_url)}" target="_blank" rel="noopener"><code>${esc(shortAddr(x.token, 6))}</code></a>` : `<code>${esc(shortAddr(x.token, 6))}</code>`}` : ""}</div>
+    </div>`).join("") : '<p class="small muted">No deposits seen.</p>';
+  const jobs = data.payouts.length ? data.payouts.map(j => `
+    <div class="dep-row"><div class="row between"><span class="small"><b>#${j.id}</b> ${esc(j.kind)} · ${coinCell(j.asset)}</span><span class="badge ${JOB_TONE[j.state] || ""}">${esc(JOB_LABEL[j.state] || j.state)}</span></div>
+      ${(j.txs || []).map(t => `<div class="tiny">${esc(t.purpose)} · ${esc(t.status)} · ${txLinkShort(t.url, t.txid)}</div>`).join("")}
+      ${j.last_error ? `<div class="tiny warn-text">${esc(j.last_error)}</div>` : ""}
+      ${j.state === "attention" || j.state === "failed" ? `<button class="btn btn-sm" type="button" data-retry="${j.id}" style="margin-top:6px">${icon("refresh", "sm")} Retry</button>` : ""}</div>`).join("") : "";
+  const wrong = data.deposits.find(x => x.wrong_asset || x.other_network);
+  $("detail").innerHTML = `
+    <div class="row between" style="margin-bottom:14px">
+      <button class="btn btn-sm btn-ghost" type="button" data-back>${icon("arrow-left", "sm")} Back</button>
+      <a class="btn btn-sm" href="/deal/${encodeURIComponent(d.code)}" target="_blank" rel="noopener">${icon("message", "sm")} Open deal room ${icon("external", "sm")}</a>
+    </div>
+    <div class="deal-head" style="margin-bottom:6px"><h1>${esc(d.code)}</h1>
+      <div class="sub">${statusBadge(d.status)} ${d.asset ? coinBadge(d.asset) + networkBadge(d.asset) : ""}${d.late_payment ? ' <span class="badge red">late payment</span>' : ""}${d.wrong_asset ? ' <span class="badge red">wrong token/network</span>' : ""}</div></div>
+    <p class="muted" style="margin:0 0 16px;white-space:pre-wrap">${esc(d.details)}</p>
+    ${d.dispute_reason ? `<div class="alert warn" style="margin-bottom:16px"><span class="emoji" aria-hidden="true">⚠️</span><div><b>Dispute reason</b><div>${esc(d.dispute_reason)}</div></div></div>` : ""}
+    <div class="case-grid">
+      <div class="stack">
+        <section class="card"><div class="card-head">${icon("message")}<h3>Transcript</h3><span class="small muted">${d.events.length} entries</span></div>
+          <div class="feed case-feed" id="caseFeed"></div></section>
+        ${data.attachments.length ? `<section class="card"><div class="card-head">${icon("paperclip")}<h3>Evidence (${data.attachments.length})</h3></div>
+          <div class="evidence">${data.attachments.map(f => f.kind === "image"
+            ? `<a class="ev-img" href="${esc(f.url)}" target="_blank" rel="noopener"><img src="${esc(f.url)}" alt="${esc(f.filename)}" loading="lazy"><span class="tiny">${esc(f.filename)} · @${esc(f.by)}</span></a>`
+            : `<a class="ev-file" href="${esc(f.url)}" target="_blank" rel="noopener">${icon("file")}<span><b class="small">${esc(f.filename)}</b><span class="tiny muted"> ${esc(fileSize(f.size))} · @${esc(f.by)}</span></span></a>`).join("")}</div></section>` : ""}
+        <section class="card"><div class="card-head">${icon("activity")}<h3>Moderator actions on this deal</h3></div>
+          ${data.audit.length ? `<div class="stack-tight">${data.audit.map(x => `<div class="small"><code class="chip">${esc(x.action)}</code> by ${esc(x.moderator)} · ${esc(fmtAgo(x.created_at))}${x.detail ? `<div class="tiny muted">${esc(x.detail)}</div>` : ""}</div>`).join("")}</div>` : '<p class="small muted">None yet.</p>'}</section>
+      </div>
+      <div class="stack">
+        ${data.resolvable || data.dismissable ? `<section class="card decide"><div class="card-head">${icon("scale")}<h3>Decide</h3></div>
+          <p class="small muted" style="margin-top:-6px">Moves real coins. Cannot be undone once sent.</p>
+          ${data.resolvable ? `<div class="stack-tight">
+            <button class="btn btn-success btn-block" type="button" data-resolve="release">${icon("send")} Release to seller</button>
+            <button class="btn btn-block" type="button" data-resolve="refund">${icon("undo")} Refund the buyer</button></div>` : ""}
+          ${data.dismissable ? `<button class="btn btn-ghost btn-block" type="button" data-dismiss style="margin-top:8px">${icon("shield")} Dismiss dispute (no funds move)</button>` : ""}
+        </section>` : `<section class="card"><div class="card-head">${icon("scale")}<h3>Decide</h3></div><p class="small muted" style="margin:0">${d.status === "paying" ? "A payout is being sent right now." : "Nothing to release or refund in this state."}</p></section>`}
+        <section class="card"><div class="card-head">${icon("coins")}<h3>Money</h3></div>
+          <div class="kv"><span>Price</span><b>${money(d.amount_usd)}</b></div>
+          <div class="kv"><span>Invoice</span><b class="mono">${d.amount ? `${esc(d.amount)} ${esc(a.symbol)}` : "—"}</b></div>
+          <div class="kv"><span>Received</span><b class="mono">${d.received ? `${esc(d.received)} ${esc(a.symbol)}` : "—"}</b></div>
+          <div class="kv"><span>Confirmations</span><b class="mono">${d.confirmations || 0}/${d.required_confirmations}</b></div>
+          ${d.shortfall ? `<div class="kv"><span>Short by</span><b class="mono warn-text">${esc(d.shortfall)} ${esc(a.symbol)}</b></div>` : ""}
+          ${d.overpaid ? `<div class="kv"><span>Overpaid by</span><b class="mono warn-text">${esc(d.overpaid)} ${esc(a.symbol)}</b></div>` : ""}
+          ${d.payout ? `<div class="kv"><span>Paid out</span><b class="mono">${esc(d.payout)} ${esc(a.symbol)}</b></div>` : ""}
+          ${d.fee_paid ? `<div class="kv"><span>Escrow fee</span><b class="mono">${esc(d.fee_paid)} ${esc(a.symbol)}</b></div>` : ""}
+          ${d.deposit_address ? `<div class="small muted" style="margin-top:10px">Escrow address ${explorerLink(d.address_url)}</div>
+            <div class="copy-field"><code class="small">${esc(d.deposit_address)}</code><button class="btn btn-ghost btn-sm" type="button" data-copy="${esc(d.deposit_address)}" aria-label="Copy escrow address">${icon("copy", "sm")}</button></div>
+            <button class="btn btn-sm" type="button" data-check-deal style="margin-top:8px">${icon("radar", "sm")} Check balance on-chain</button><div class="small" id="chainOut" style="margin-top:6px"></div>` : ""}
+          ${d.payout_address ? `<div class="small muted" style="margin-top:10px">Payout address</div><code class="chip long">${esc(d.payout_address)}</code>` : ""}
+          ${d.payout_txid ? `<div class="small" style="margin-top:6px">Payout ${txLinkShort(d.payout_url, d.payout_txid)}</div>` : ""}
+        </section>
+        <section class="card"><div class="card-head">${icon("inbox")}<h3>Deposits</h3></div>${deposits}</section>
+        ${jobs ? `<section class="card"><div class="card-head">${icon("send")}<h3>Payouts</h3></div>${jobs}</section>` : ""}
+        <section class="card"><div class="card-head">${icon("users")}<h3>Traders</h3></div>
+          <div class="stack-tight">${person(data.sender, "buyer")}${person(data.receiver, "seller")}</div></section>
+        ${d.deposit_address ? `<section class="card"><div class="card-head">${icon("undo")}<h3>Recover funds</h3></div>
+          <p class="small muted" style="margin-top:-6px">For coins the deal will not pay out itself: a payment after it closed, a coin sent on another EVM network, or the wrong token.</p>
+          <form id="recoverForm" class="stack-tight">
+            <label class="field"><span>Chain / coin</span><select class="input" id="recAsset">${data.recovery_assets.map(x => `<option value="${esc(x.id)}"${(wrong ? x.id === wrong.asset : x.id === (d.asset && d.asset.id)) ? " selected" : ""}>${esc(x.label)}</option>`).join("")}</select></label>
+            ${a.family === "evm" ? `<label class="field"><span>Token contract (only for a wrong token)</span><input class="input mono" id="recToken" placeholder="0x…" value="${esc(wrong && wrong.token ? wrong.token : "")}"></label>` : ""}
+            <label class="field"><span>Send to address</span><input class="input mono" id="recAddress" placeholder="${esc(a.family === "evm" ? "0x…" : "")}" autocomplete="off"></label>
+            <button class="btn" type="submit">${icon("send", "sm")} Queue recovery…</button>
+          </form></section>` : ""}
+        <section class="card"><div class="card-head">${icon("file")}<h3>Private notes</h3></div>
+          <p class="small muted" style="margin-top:-6px">Traders never see these.</p>
+          <form id="noteForm"><textarea class="input" id="noteText" rows="3" maxlength="2000" placeholder="What did you find?"></textarea>
+            <button class="btn btn-sm btn-primary" type="submit" style="margin-top:8px">Save note</button></form>
+          <div id="noteList" class="stack-tight" style="margin-top:12px">${renderNotes(data.notes)}</div></section>
+        <section class="card danger-zone"><div class="card-head">${icon("trash")}<h3>Housekeeping</h3></div>
+          <div class="row">${data.archived
+            ? `<button class="btn btn-sm" type="button" data-restore>Restore</button><button class="btn btn-sm btn-danger" type="button" data-delete="purge">Delete forever…</button>`
+            : `<button class="btn btn-sm btn-danger" type="button" data-delete="archive">Archive deal…</button>`}</div></section>
+      </div>
+    </div>`;
+  $("caseFeed").innerHTML = d.events.map(ev => renderEvent(ev, d, ME.id)).join("") || '<p class="small muted">No messages.</p>';
+  $("detail").dataset.code = d.code;
+  $("detail").dataset.holds = String(["funded", "release_confirm", "payout_address", "paying", "cancel_requested", "disputed"].includes(d.status));
+  document.title = `${d.code} · Moderation`;
 }
 
-function backupDb() {
-  toast("Preparing snapshot…");
-  location.href = "/api/admin/db/backup";
+function renderNotes(notes) {
+  return notes.length ? notes.map(n => `<div class="note"><div class="small" style="white-space:pre-wrap">${esc(n.note)}</div>
+      <div class="tiny muted">${esc(n.moderator)} · ${esc(fmtAgo(n.created_at))}</div></div>`).join("")
+    : '<p class="small muted">No notes yet.</p>';
 }
 
-/* --------------------------------------------------------------- audit tab */
-async function loadAudit() {
-  const { audit } = await api("/api/admin/audit");
-  document.getElementById("auditRows").innerHTML = audit.length ? audit.map(a => `
-    <tr>
-      <td class="muted">${fmtAgo(a.created_at)}</td>
-      <td>${esc(a.moderator)}</td>
-      <td><code class="chip">${esc(a.action)}</code></td>
-      <td>${esc(a.target_type)} ${esc(a.target_id)}</td>
-      <td class="wrap muted">${esc(a.detail)}</td>
-    </tr>`).join("") :
-    `<tr><td colspan="5" class="muted" style="padding:20px">Nothing logged yet.</td></tr>`;
+async function resolveDeal(action) {
+  const code = $("detail").dataset.code;
+  const release = action === "release";
+  await modal({
+    title: release ? "💸 Force release to the seller" : "↩️ Force refund to the buyer",
+    lead: "Leave the address empty to ask the recipient for theirs in the deal room. With an address the payout is sent straight away.",
+    html: `<label class="field"><span>Recipient address (optional)</span><input class="input mono" id="resAddr" autocomplete="off" spellcheck="false"></label>
+      <label class="check"><input type="checkbox" id="resSure"> I have read the transcript and evidence, and this cannot be undone.</label>`,
+    actions: [{ label: "Cancel", value: null, style: "btn-ghost" },
+              { label: release ? "Release" : "Refund", value: 1, style: release ? "btn-success" : "btn-danger", submit: true }],
+    onSubmit: async root => {
+      if (!root.querySelector("#resSure").checked) throw new Error("Tick the box to confirm.");
+      await api(`/api/deals/${encodeURIComponent(code)}/action`, { body: { action: "admin." + action, address: root.querySelector("#resAddr").value.trim() } });
+      toast(release ? "Release started ✓" : "Refund started ✓", "ok");
+      return true;
+    },
+  }).then(done => { if (done) { refreshCounts(); run(() => loadCase(code)); } });
 }
 
-/* ------------------------------------------------------------------ init */
-/* The same card in two places: the disputes queue shows the money settings,
-   the wallet tab shows whether keys can be exported. */
-function walletCard(w, rows, xpubNote) {
-  const kvRow = ([label, value]) => `
-    <div class="kv-line"><span>${esc(label)}</span><b>${value}</b></div>`;
-  return `<h3 class="label-h">${icon("wallet")} Escrow wallet</h3>
-    ${[["Network", `${esc(w.network)} · ${esc(w.provider)}`],
-       ["Derivation", `<span class="mono">${esc(w.path)}/0/n</span>`],
-       ["Confirmations", esc(w.required_confirmations)],
-       ...rows].map(kvRow).join("")}
-    <div class="muted" style="margin-top:12px">Account xpub${xpubNote}</div>
-    <div class="address-box" style="margin-top:6px;font-size:11.5px">${esc(w.xpub)}</div>`;
+async function dismissDispute() {
+  const code = $("detail").dataset.code;
+  await modal({
+    title: "🛡️ Dismiss the dispute",
+    lead: "The deal goes back to where the traders can finish it themselves. No funds move.",
+    html: `<label class="field"><span>Note to the traders (optional)</span><textarea class="input" id="disNote" maxlength="300" rows="3"></textarea></label>`,
+    actions: [{ label: "Cancel", value: null, style: "btn-ghost" }, { label: "Dismiss dispute", value: 1, style: "btn-primary", submit: true }],
+    onSubmit: async root => {
+      await api(`/api/deals/${encodeURIComponent(code)}/action`, { body: { action: "admin.dismiss", reason: root.querySelector("#disNote").value.trim() } });
+      toast("Dispute dismissed", "ok");
+      return true;
+    },
+  }).then(done => { if (done) { refreshCounts(); run(() => loadCase(code)); } });
 }
 
-api("/api/admin/wallet").then(w => {
-  const walletTab = document.getElementById("walletCard");
-  if (walletTab) {
-    walletTab.innerHTML = walletCard(w, [
-      ["Key export", w.keys_exposed ? '<span class="badge red">enabled</span>'
-                                    : '<span class="badge green">disabled</span>'],
-    ], ' <span class="muted">(watch-only, safe to share)</span>');
+async function checkDealBalance(btn) {
+  const code = $("detail").dataset.code;
+  const out = $("chainOut");
+  const b = await busy(btn, () => api(`${dealApi(code)}/balance`), "Checking…");
+  if (!b) return;
+  out.innerHTML = (b.empty ? `<span class="ok-text">✅ Empty — 0 ${esc(b.symbol)}</span>`
+    : `<b>${esc(b.balance)} ${esc(b.symbol)}</b> <span class="muted">(${esc(b.confirmed)} confirmed)</span>`)
+    + (b.belongs_to_wallet ? "" : `<div class="warn-text small">⚠️ This address was not derived from the current wallet seed.</div>`);
+}
+
+async function recover(form) {
+  const code = $("detail").dataset.code;
+  const asset = form.querySelector("#recAsset").value;
+  const token = form.querySelector("#recToken") ? form.querySelector("#recToken").value.trim() : "";
+  const address = form.querySelector("#recAddress").value.trim();
+  if (!address) { toast("Enter the address to send the funds to.", "error"); return; }
+  const ok = await confirmDialog({ title: "Queue this recovery?", emoji: "↩️", ok: "Queue recovery", style: "btn-danger",
+    body: `Everything of <b>${esc(assetOf(asset).label)}</b>${token ? ` (token <code>${esc(shortAddr(token, 6))}</code>)` : ""} at this deal's address goes to <code class="chip">${esc(address)}</code>. The deal's status does not change. This is audited and cannot be undone once sent.` });
+  if (!ok) return;
+  const res = await busy(form.querySelector("button[type=submit]"),
+    () => api(`${dealApi(code)}/recover`, { body: { asset, token, address } }), "Queueing…");
+  if (res) { toast(`Recovery queued (job #${res.job})`, "ok"); run(() => loadCase(code)); }
+}
+
+async function addNote(form) {
+  const code = $("detail").dataset.code;
+  const box = form.querySelector("#noteText");
+  if (!box.value.trim()) return;
+  const res = await busy(form.querySelector("button"), () => api(`${dealApi(code)}/notes`, { body: { note: box.value } }), "Saving…");
+  if (res) { box.value = ""; $("noteList").innerHTML = renderNotes(res.notes); toast("Note saved", "ok"); }
+}
+
+async function deleteDeal(mode) {
+  const code = $("detail").dataset.code;
+  const holds = $("detail").dataset.holds === "true";
+  const purge = mode === "purge";
+  let verified = false;
+  await modal({
+    title: purge ? `Delete ${esc(code)} forever` : `Archive ${esc(code)}`,
+    lead: purge ? "Erases the deal, its transcript and evidence. Cannot be undone." : "Hidden from everyone but recoverable; the transcript is kept.",
+    html: `<div class="card flat pad-sm"><div class="row between"><b class="small">Escrow address balance</b><button class="btn btn-sm" type="button" id="delCheck">Check on-chain</button></div>
+        <div class="small muted" id="delOut" style="margin-top:6px">Not checked — nothing queries the chain unless you press the button.</div></div>
+      ${holds ? `<div class="alert warn" style="margin-top:12px"><span class="emoji" aria-hidden="true">⚠️</span><div>This deal's status says it may hold funds. Deleting it removes the record of which key controls its address.</div></div>
+        <label class="check" style="margin-top:10px"><input type="checkbox" id="delForce"> Delete it anyway</label>` : ""}
+      <label class="field" style="margin-top:12px"><span>Reason (for the audit log)</span><input class="input" id="delReason" placeholder="test data"></label>`,
+    actions: [{ label: "Cancel", value: null, style: "btn-ghost" }, { label: purge ? "Delete forever" : "Archive", value: 1, style: "btn-danger", submit: true }],
+    onMount: root => root.querySelector("#delCheck").addEventListener("click", async ev => {
+      const out = root.querySelector("#delOut");
+      const b = await busy(ev.currentTarget, () => api(`${dealApi(code)}/balance`), "Checking…");
+      if (!b) return;
+      verified = true;
+      out.innerHTML = b.empty ? `<span class="ok-text">✅ Empty — safe to delete.</span>` : `<span class="bad-text">Holds ${esc(b.balance)} ${esc(b.symbol)}. Move it first.</span>`;
+    }),
+    onSubmit: async root => {
+      const force = !!(root.querySelector("#delForce") && root.querySelector("#delForce").checked);
+      if (holds && !force) throw new Error("Tick 'Delete it anyway' to confirm.");
+      const res = await api(dealApi(code), { method: "DELETE", body: { purge, force, check_chain: verified, reason: root.querySelector("#delReason").value } });
+      toast(`${code} ${res.mode || "deleted"}`, "ok");
+      return true;
+    },
+  }).then(done => { if (done) { if (purge) go(S.lastTab); else run(() => loadCase(code)); } });
+}
+
+async function restoreDeal() {
+  const code = $("detail").dataset.code;
+  const res = await run(() => api(`${dealApi(code)}/restore`, { body: {} }));
+  if (res) { toast(`${code} restored`, "ok"); run(() => loadCase(code)); }
+}
+
+/* ============================================================= user view == */
+async function loadUser(id) {
+  const { user: u, stats: s, deals } = await api(`/api/admin/users/${encodeURIComponent(id)}`);
+  stamp();
+  const linked = [["Telegram", u.telegram], ["Discord", u.discord], ["Instagram", u.instagram]].filter(x => x[1]);
+  const tile = (label, value, sub = "") => `<div class="card stat"><div class="k">${esc(label)}</div><div class="v">${value}</div>${sub ? `<div class="d">${sub}</div>` : ""}</div>`;
+  $("detail").innerHTML = `
+    <div class="row between" style="margin-bottom:14px"><button class="btn btn-sm btn-ghost" type="button" data-back>${icon("arrow-left", "sm")} Back</button></div>
+    <div class="profile-head">
+      <img class="avatar xl" src="${esc(u.avatar_url)}" alt="">
+      <div style="flex:1;min-width:0"><h1>@${esc(u.username)} ${u.is_admin ? '<span class="badge blue">staff</span>' : ""} ${u.banned ? '<span class="badge red">suspended</span>' : '<span class="badge green">active</span>'}</h1>
+        <div class="small muted">${esc(u.email)} · joined ${esc(fmtDate(u.created_at))} · last active ${esc(fmtAgo(u.last_seen))} · last sign-in ${esc(fmtAgo(u.last_login))}</div>
+        ${u.banned && u.banned_reason ? `<div class="small bad-text" style="margin-top:4px">Reason: ${esc(u.banned_reason)}</div>` : ""}
+        ${linked.length ? `<div class="row" style="gap:6px;margin-top:8px">${linked.map(([k, v]) => `<span class="chip">${esc(k)}: ${esc(v)}</span>`).join("")}</div>` : '<div class="tiny muted" style="margin-top:6px">No linked accounts.</div>'}</div>
+      ${u.is_admin || u.id === ME.id ? "" : `<div class="row">${u.banned
+        ? `<button class="btn" type="button" data-ban="0" data-user="${u.id}" data-name="${esc(u.username)}">${icon("undo", "sm")} Unban</button>`
+        : `<button class="btn btn-danger" type="button" data-ban="1" data-user="${u.id}" data-name="${esc(u.username)}">${icon("ban", "sm")} Suspend…</button>`}
+        <button class="btn btn-ghost" type="button" data-delete-user="${u.id}" data-name="${esc(u.username)}">${icon("trash", "sm")} Delete…</button></div>`}
+    </div>
+    <div class="grid grid-4 stat-grid" style="margin-top:18px">
+      ${tile("Deals", s.total_deals.toLocaleString(), `${s.open} open · ${s.deals_sent} as buyer · ${s.deals_received} as seller`)}
+      ${tile("Completed", s.completed.toLocaleString(), `${s.refunded} refunded · ${s.cancelled} cancelled`)}
+      ${tile("Disputed", s.disputed.toLocaleString(), s.disputed ? "⚠️ has been in a dispute" : "never disputed")}
+      ${tile("Success rate", s.success_rate === null ? "—" : s.success_rate + "%", u.rating ? `${u.rating}★ from ${u.rating_count} rating${u.rating_count === 1 ? "" : "s"}` : "no ratings yet")}
+    </div>
+    <div class="admin-grid" style="margin-top:14px">
+      <section class="card"><div class="card-head">${icon("coins")}<h3>Volume</h3></div>
+        <div class="kv"><span>Total released</span><b>${money(s.volume_usd)}</b></div>
+        <div class="kv"><span>Paid as buyer</span><b>${money(s.volume_sent_usd)}</b></div>
+        <div class="kv"><span>Received as seller</span><b>${money(s.volume_received_usd)}</b></div>
+        <div class="kv"><span>Largest deal</span><b>${money(s.largest_deal_usd)}</b></div>
+        ${Object.keys(s.volume_by_coin).length ? `<div class="stack-tight" style="margin-top:10px">${Object.entries(s.volume_by_coin).map(([id, v]) => `<div class="row between">${coinCell(id)}<span class="mono small">${esc(v)} ${esc(assetOf(id).symbol)}</span></div>`).join("")}</div>` : ""}
+      </section>
+      <section class="card"><div class="card-head">${icon("clipboard")}<h3>Deal history</h3><span class="small muted">${deals.length}</span></div>
+        <div class="table-wrap"><table class="list"><thead><tr><th>Deal</th><th>Coin</th><th class="num">Amount</th><th>Status</th><th>Updated</th></tr></thead><tbody>
+        ${deals.length ? deals.map(d => `<tr><td>${dealLink(d.code)}</td><td>${coinCell(d.asset)}</td><td class="num">${d.amount_usd ? money(d.amount_usd) : "—"}</td><td>${statusBadge(d.status)}</td><td class="small muted">${esc(fmtAgo(d.updated_at))}</td></tr>`).join("") : emptyRow(5, "No deals.")}
+        </tbody></table></div>
+      </section>
+    </div>`;
+  document.title = `@${u.username} · Moderation`;
+}
+
+async function banUser(btn) {
+  const id = btn.dataset.user;
+  const name = btn.dataset.name;
+  if (btn.dataset.ban === "0") {
+    const res = await busy(btn, () => api(`/api/admin/users/${id}/ban`, { body: { banned: false } }), "Reinstating…");
+    if (res) { toast(`@${name} reinstated`, "ok"); run(() => loadUser(id)); }
+    return;
   }
-  document.getElementById("wallet").innerHTML = walletCard(w, [
-    ["Fee rate", `${esc(w.fee_rate)} litoshi/vB`],
-    ["Service fee", `${esc(w.platform_fee_percent)}%`],
-  ], "");
-}).catch(err => toast(err.message, "error"));
+  await modal({
+    title: `🚫 Suspend @${esc(name)}`,
+    lead: "They are signed out at once and cannot sign back in. Deals holding coins must be resolved first — the server refuses otherwise.",
+    html: `<label class="field"><span>Reason (kept internally)</span><input class="input" id="banReason" placeholder="Scam attempt on CMM-…"></label>`,
+    actions: [{ label: "Cancel", value: null, style: "btn-ghost" }, { label: "Suspend account", value: 1, style: "btn-danger", submit: true }],
+    onSubmit: async root => {
+      await api(`/api/admin/users/${id}/ban`, { body: { banned: true, reason: root.querySelector("#banReason").value } });
+      toast(`@${name} suspended`, "ok");
+      return true;
+    },
+  }).then(done => { if (done) run(() => loadUser(id)); });
+}
 
-const deepLink = new URLSearchParams(location.search).get("deal");
-run(deepLink ? () => loadDisputes().then(() => loadCase(deepLink)) : loadDisputes);
+async function deleteUser(btn) {
+  const id = btn.dataset.deleteUser;
+  const name = btn.dataset.name;
+  await modal({
+    title: `Delete @${esc(name)}`,
+    lead: "Removes the account permanently. Refused if they appear in any deal — suspend them instead so the record stays intact.",
+    html: `<label class="field"><span>Reason (for the audit log)</span><input class="input" id="delUserReason" placeholder="test account"></label>`,
+    actions: [{ label: "Cancel", value: null, style: "btn-ghost" }, { label: "Delete account", value: 1, style: "btn-danger", submit: true }],
+    onSubmit: async root => {
+      await api(`/api/admin/users/${id}`, { method: "DELETE", body: { reason: root.querySelector("#delUserReason").value } });
+      toast(`@${name} deleted`, "ok");
+      return true;
+    },
+  }).then(done => { if (done) go("users"); });
+}
 
-/* Only the queue refreshes itself, and only while you are looking at it: a
-   moderator reading a case does not want the page moving underneath them. */
+/* ========================================================= bulk cleanup == */
+const CLEANUP_SAFE = ["completed", "refunded", "cancelled", "expired", "awaiting_partner", "roles", "role_confirm", "tos", "amount", "awaiting_payment"];
+const CLEANUP_FUNDED = ["funded", "release_confirm", "payout_address", "paying", "cancel_requested", "disputed"];
+
+async function cleanupDeals() {
+  const pick = (s, checked, funded) => `<label class="check${funded ? " funded-opt" : ""}"${funded ? " hidden" : ""}><input type="checkbox" class="cst" value="${s}"${checked ? " checked" : ""}> ${statusBadge(s)}${funded ? ' <span class="tiny muted">checked empty first</span>' : ""}</label>`;
+  await modal({
+    title: "Bulk delete deals", wide: true,
+    lead: "Only statuses that cannot hold funds are offered unless you allow more. Preview first.",
+    html: `<div class="check-grid">${CLEANUP_SAFE.map(s => pick(s, ["completed", "refunded", "cancelled", "expired"].includes(s), false)).join("")}${CLEANUP_FUNDED.map(s => pick(s, false, true)).join("")}</div>
+      <div class="stack-tight" style="margin-top:12px">
+        <label class="check"><input type="checkbox" id="cPurge"> Permanently erase (otherwise archive, which is reversible)</label>
+        <label class="check"><input type="checkbox" id="cChain"> Check each escrow address on-chain first (slower)</label>
+        <label class="check"><input type="checkbox" id="cForce"> Also offer statuses that say they hold funds</label></div>
+      <div id="cPreview" class="small" style="margin-top:12px"></div>`,
+    actions: [{ label: "Cancel", value: null, style: "btn-ghost" }, { label: "Preview", value: "dry", style: "", submit: true }, { label: "Delete them", value: "go", style: "btn-danger", submit: true }],
+    onMount: root => {
+      root.querySelector("#cForce").addEventListener("change", ev => root.querySelectorAll(".funded-opt").forEach(el => { el.hidden = !ev.target.checked; }));
+      root.querySelector(".modal-actions [data-i='2']").hidden = true;
+    },
+    onSubmit: async (root, value) => {
+      const opts = { statuses: [...root.querySelectorAll(".cst:checked")].filter(c => !c.closest("[hidden]")).map(c => c.value),
+        purge: root.querySelector("#cPurge").checked, check_chain: root.querySelector("#cChain").checked, force: root.querySelector("#cForce").checked };
+      if (value === "dry") {
+        const res = await api("/api/admin/deals/cleanup", { body: { ...opts, dry_run: true } });
+        root.querySelector("#cPreview").innerHTML = `<b>${res.would_delete} deal(s)</b> would be ${res.purge ? "permanently erased" : "archived"}.`
+          + (res.blocked.length ? `<div class="warn-text">${res.blocked.length} skipped because they may hold funds.</div>` : "");
+        root.querySelector(".modal-actions [data-i='2']").hidden = !res.would_delete;
+        return false;
+      }
+      const res = await api("/api/admin/deals/cleanup", { body: { ...opts, dry_run: false, reason: "bulk cleanup" } });
+      toast(`${res.deleted} deal(s) ${res.purge ? "erased" : "archived"}`, "ok");
+      return true;
+    },
+  }).then(done => { if (done) run(loadDeals); });
+}
+
+async function cleanupUsers() {
+  await modal({
+    title: "Bulk delete accounts",
+    lead: "Deletes every account that appears in no deal. Moderators, you, and anyone attached to a deal are always skipped.",
+    html: `<label class="field"><span>Only names or emails containing (optional)</span><input class="input" id="uPattern" placeholder="example.com"></label><div id="uPreview" class="small"></div>`,
+    actions: [{ label: "Cancel", value: null, style: "btn-ghost" }, { label: "Preview", value: "dry", style: "", submit: true }, { label: "Delete them", value: "go", style: "btn-danger", submit: true }],
+    onMount: root => { root.querySelector(".modal-actions [data-i='2']").hidden = true; },
+    onSubmit: async (root, value) => {
+      const pattern = root.querySelector("#uPattern").value.trim();
+      if (value === "dry") {
+        const res = await api("/api/admin/users/cleanup", { body: { pattern, dry_run: true } });
+        root.querySelector("#uPreview").innerHTML = `<b>${res.would_delete} account(s)</b> would be deleted.`
+          + (res.eligible.length ? `<div class="muted">${res.eligible.slice(0, 8).map(u => "@" + esc(u.username)).join(", ")}${res.eligible.length > 8 ? ` +${res.eligible.length - 8} more` : ""}</div>` : "")
+          + (res.blocked.length ? `<div class="warn-text">${res.blocked.length} skipped.</div>` : "");
+        root.querySelector(".modal-actions [data-i='2']").hidden = !res.would_delete;
+        return false;
+      }
+      const res = await api("/api/admin/users/cleanup", { body: { pattern, dry_run: false, reason: "bulk cleanup" } });
+      toast(`${res.deleted} account(s) deleted`, "ok");
+      return true;
+    },
+  }).then(done => { if (done) run(loadUsers); });
+}
+
+/* =============================================================== wiring == */
+document.addEventListener("click", ev => {
+  const t = ev.target;
+  const hit = sel => t.closest(sel);
+  let el;
+  if ((el = hit("#tabs [data-tab]"))) return go(el.dataset.tab);
+  if ((el = hit("[data-go]"))) return go(el.dataset.go);
+  if ((el = hit("[data-open-deal]"))) return go("deal=" + el.dataset.openDeal);
+  if ((el = hit("[data-open-user]"))) return go("user=" + el.dataset.openUser);
+  if (hit("[data-back]")) return S.navigated ? history.back() : go(S.lastTab);
+  if (hit("[data-refresh]")) {
+    if (!$("detail").hidden) return route();
+    return run(() => S.tab === "overview" ? loadOverview(true) : LOADERS[S.tab]());
+  }
+  if ((el = hit("[data-toggle-table]"))) {
+    const open = $("chartTable").hidden;
+    $("chartTable").hidden = !open;
+    el.setAttribute("aria-expanded", String(open));
+    return;
+  }
+  if ((el = hit("[data-gas]"))) return run(() => loadGas(el));
+  if ((el = hit("[data-job-state]"))) {
+    S.jobState = el.dataset.jobState;
+    document.querySelectorAll("[data-job-state]").forEach(b => { b.classList.toggle("on", b === el); b.setAttribute("aria-checked", String(b === el)); });
+    return run(loadJobs);
+  }
+  if ((el = hit("[data-retry]"))) return run(() => retryJob(el.dataset.retry, el));
+  if ((el = hit("[data-balance]"))) return checkAddress(el);
+  if ((el = hit("[data-reveal]"))) return run(() => revealKey(el.dataset.reveal, Number(el.dataset.index)));
+  if ((el = hit("[data-resolve]"))) return run(() => resolveDeal(el.dataset.resolve));
+  if (hit("[data-dismiss]")) return run(dismissDispute);
+  if ((el = hit("[data-check-deal]"))) return run(() => checkDealBalance(el));
+  if ((el = hit("[data-delete]"))) return run(() => deleteDeal(el.dataset.delete));
+  if (hit("[data-restore]")) return run(restoreDeal);
+  if ((el = hit("[data-ban]"))) return run(() => banUser(el));
+  if ((el = hit("[data-delete-user]"))) return run(() => deleteUser(el));
+  if (hit("[data-cleanup-deals]")) return run(cleanupDeals);
+  if (hit("[data-cleanup-users]")) return run(cleanupUsers);
+  if ((el = hit("[data-db-page]"))) return run(() => loadTable(S.dbPage + Number(el.dataset.dbPage)));
+  if (hit("[data-export]")) {
+    const q = $("dbSearch").value.trim();
+    location.href = `/api/admin/db/${$("dbTable").value}/export.csv` + (q ? "?q=" + encodeURIComponent(q) : "");
+    return;
+  }
+  if (hit("[data-backup]")) { toast("Preparing a snapshot…"); location.href = "/api/admin/db/backup"; }
+});
+
+document.addEventListener("submit", ev => {
+  const form = ev.target;
+  const handlers = {
+    dealFilters: () => run(loadDeals), userFilters: () => run(loadUsers), dbForm: () => run(() => loadTable(1)),
+    settingsForm: () => run(() => saveSettings(form)), recoverForm: () => run(() => recover(form)), noteForm: () => run(() => addNote(form)),
+  };
+  if (handlers[form.id]) { ev.preventDefault(); handlers[form.id](); }
+});
+
+/* Arrow keys move between tabs (WAI-ARIA tabs pattern). */
+$("tabs").addEventListener("keydown", ev => {
+  const step = { ArrowRight: 1, ArrowLeft: -1 }[ev.key];
+  if (!step) return;
+  const tabs = [...document.querySelectorAll("#tabs [data-tab]")];
+  const at = tabs.indexOf(document.activeElement);
+  if (at < 0) return;
+  const next = tabs[(at + step + tabs.length) % tabs.length];
+  next.focus();
+  go(next.dataset.tab);
+});
+
+const refilter = debounce(() => run(loadDeals));
+$("dealSearch").addEventListener("input", refilter);
+["dealStatus", "dealAsset", "dealArchived"].forEach(id => $(id).addEventListener("change", () => run(loadDeals)));
+$("userSearch").addEventListener("input", debounce(() => run(loadUsers)));
+$("addrSearch").addEventListener("input", renderAddresses);
+$("addrFamily").addEventListener("change", renderAddresses);
+$("auditSearch").addEventListener("input", renderAudit);
+$("dbTable").addEventListener("change", () => run(() => loadTable(1)));
+window.addEventListener("hashchange", route);
+window.addEventListener("resize", debounce(() => { if (S.overview && S.tab === "overview" && $("detail").hidden) renderChart(S.overview.series); }, 150));
+
+/* The overview and the case queue refresh themselves while visible; a
+   moderator reading a case or a table does not want it moving underneath. */
 setInterval(() => {
-  if (document.hidden) return;
-  if (document.querySelector('.tab[data-tab="disputes"]').classList.contains("on")
-      && document.getElementById("caseView").classList.contains("hidden")) {
-    run(loadDisputes);
-  }
-}, 20000);
+  tickUpdated();
+  if (document.hidden || !$("detail").hidden) return;
+  if (S.tab === "overview" && Date.now() / 1000 - S.loadedAt > 30) run(() => loadOverview());
+  if (S.tab === "cases" && Date.now() / 1000 - S.loadedAt > 30) run(loadCases);
+}, 5000);
+
+initDealFilters();
+route();

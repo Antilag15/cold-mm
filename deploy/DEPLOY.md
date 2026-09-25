@@ -1,198 +1,170 @@
 # Deploying Cold MM
 
-One small VPS. 1 vCPU and 1 GB is plenty — the app is idle by design, because
-nothing reads the blockchain on a timer.
+One small Linux VPS (Ubuntu 24.04, 1 vCPU, 1–2 GB RAM, 20 GB disk) runs the
+whole thing. Two ways: **Docker Compose** (A) or **systemd + Caddy on the
+host** (B). Both give you the same three pieces:
 
-## Why not somewhere easier
+| Piece | What it does |
+|---|---|
+| web | site + API (waitress), listens on 127.0.0.1:8000 / the compose network |
+| worker | payment watcher, payout executor, expiry, chain health checks |
+| Caddy | HTTPS (automatic Let's Encrypt), compression, forwards to web |
 
-**Vercel, Netlify and anything serverless will not run this.** Three reasons,
-all structural rather than fixable with configuration:
+The database is SQLite in `data/` (shared by web and worker). Do **not** run
+this on serverless platforms: the worker is a long-running process, deal rooms
+hold event streams open for minutes, and the database, uploads and secret key
+live on disk.
 
-* The scan worker is a background thread started inside the process
-  (`app/scanner.py`). Serverless has no process to keep it in.
-* Deal rooms hold an open `text/event-stream` connection for up to 15 minutes.
-  Serverless request timeouts are seconds.
-* SQLite, uploaded evidence, `secret_key` and `dev_seed.hex` all live on local
-  disk and must survive a restart.
+---
 
-Render, Railway and Heroku can work, but only pinned to **one** instance with a
-persistent volume attached. The moment the platform scales you to two, you have
-two scan workers spending twice your chain API budget on the same deals.
+## 0. Before the server: seeds and accounts
 
-## 1. Server
+1. On a trusted machine: `python tools/newwallet.py` → three phrases (Litecoin,
+   EVM, Solana). **Write them down offline, twice.** They are the money.
+2. Fee addresses you control (one per chain family) for `*_FEE_ADDRESS`.
+3. RPC provider keys (Alchemy/Infura/QuickNode for Ethereum/Polygon/BSC,
+   Helius/QuickNode for Solana). Public endpoints are rate limited.
+4. SMTP credentials on your own domain (SPF + DKIM) for sign-in codes.
+5. A domain whose A/AAAA record points at the server.
 
-Ubuntu 24.04 (Caddy is in its standard repositories; on 22.04 you would have
-to add Caddy's own apt repository first). As a user with sudo:
+## 1. Server basics
 
 ```bash
-sudo apt update && sudo apt install -y python3-venv caddy rsync
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y ufw unattended-upgrades
+sudo ufw allow OpenSSH && sudo ufw allow 80,443/tcp && sudo ufw allow 443/udp
+sudo ufw enable
 ```
 
-Create a dedicated account so the app is not running as you:
+The app itself is never exposed: only Caddy listens publicly.
+
+## 2. Configuration (both options)
 
 ```bash
+sudo mkdir -p /srv/coldmm && sudo chown $USER /srv/coldmm
+git clone <your repo> /srv/coldmm && cd /srv/coldmm
+cp .env.example .env && chmod 600 .env
+```
+
+Edit `.env`:
+
+```ini
+APP_ENV=production
+NETWORK=mainnet
+MOCK_CHAINS=false
+BASE_URL=https://escrow.example.com
+SECRET_KEY=<python3 -c "import secrets; print(secrets.token_hex(32))">
+HOST=127.0.0.1
+PORT=8000
+TRUSTED_PROXIES=1
+ADMIN_EMAILS=you@example.com
+SMTP_HOST=...  SMTP_PORT=587  SMTP_USER=...  SMTP_PASS=...  SMTP_TLS=true
+MAIL_FROM=Cold MM <no-reply@example.com>
+RPC_URLS_ETHEREUM=https://eth-mainnet.g.alchemy.com/v2/<key>
+RPC_URLS_POLYGON=https://polygon-mainnet.g.alchemy.com/v2/<key>
+RPC_URLS_BSC=https://bsc-dataseed.bnbchain.org
+RPC_URLS_SOLANA=https://mainnet.helius-rpc.com/?api-key=<key>
+LTC_FEE_ADDRESS=...
+EVM_FEE_ADDRESS=0x...
+SOLANA_FEE_ADDRESS=...
+WALLET_EXPOSE_KEYS=false
+```
+
+**Seeds** — pick one (README → Seeds explains each):
+
+* files: `mkdir -m 700 secrets`, one phrase per file (`chmod 600`), and
+  `LTC_MNEMONIC_FILE=/run/secrets/ltc_mnemonic` (Docker) or
+  `LTC_MNEMONIC_FILE=/srv/coldmm/secrets/ltc_mnemonic` (systemd), same for
+  `EVM_` and `SOLANA_`;
+* encrypted: `python tools/seedcrypt.py encrypt LTC_MNEMONIC` → paste the
+  `LTC_MNEMONIC_ENCRYPTED=amm1:...` line, and keep the key in a file given by
+  `SEED_ENCRYPTION_KEY_FILE`.
+
+## 3A. Docker Compose
+
+```bash
+curl -fsSL https://get.docker.com | sh
+cd /srv/coldmm
+# Docker secrets: uncomment the `secrets:` blocks in docker-compose.yml
+echo "DOMAIN=escrow.example.com" >> .env      # read by compose for Caddy
+docker compose up -d --build
+docker compose ps                              # web and worker "healthy"
+docker compose logs -f worker
+```
+
+Upgrade: `git pull && docker compose up -d --build` (migrations run on start).
+Backups: `docker compose exec worker python tools/backup_db.py`, e.g. from the
+host's crontab, then copy `/var/lib/docker/volumes/coldmm_data/_data/backups`
+off the server.
+
+## 3B. systemd + Caddy
+
+```bash
+sudo apt install -y python3-venv caddy
 sudo useradd --system --home /srv/coldmm --shell /usr/sbin/nologin coldmm
+cd /srv/coldmm
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+sudo mkdir -p data && sudo chown -R coldmm:coldmm data .env secrets 2>/dev/null
+sudo chmod 600 .env
+
+sudo cp deploy/coldmm-web.service deploy/coldmm-worker.service \
+        deploy/coldmm-backup.service deploy/coldmm-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now coldmm-web coldmm-worker coldmm-backup.timer
+
+sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
+echo "DOMAIN=escrow.example.com" | sudo tee /etc/default/caddy
+sudo systemctl edit caddy        # add:  [Service]  EnvironmentFile=/etc/default/caddy
+sudo systemctl restart caddy
 ```
 
-## 2. Code
+Logs: `journalctl -u coldmm-web -u coldmm-worker -f`. Upgrade: `git pull`,
+`.venv/bin/pip install -r requirements.txt`, `sudo systemctl restart
+coldmm-web coldmm-worker`.
 
-From your machine — note the exclusions, especially `.env`:
+## 4. Prove it before taking money
 
-```bash
-rsync -av --exclude .venv --exclude data --exclude .env --exclude __pycache__ --exclude .claude ./ you@your-server:/tmp/coldmm/
-```
+1. `https://escrow.example.com/healthz` → `{"ok": true, ...}` (point an uptime
+   monitor at it).
+2. `python tools/wallet_tool.py preflight` (inside the container:
+   `docker compose exec worker python tools/wallet_tool.py preflight`) — real
+   chains, mainnet, SMTP, https, the production guard, every coin's RPC (chain
+   id, token decimals on chain), live prices and gas-wallet balances against
+   their minimum, then warnings such as missing fee addresses. It must say READY.
+3. Admin → Overview: every coin "ok", watcher running, gas wallets checked.
+4. **Fund the gas wallets** (Admin → Overview → Gas wallets shows the
+   addresses): a little POL on Polygon and BNB on BSC; ETH only if you add
+   Ethereum tokens.
+5. Run one small real deal per coin between two accounts you own, all the way
+   to payout, and one refund.
 
-On the server:
+## 5. Day to day
 
-```bash
-sudo mv /tmp/coldmm /srv/coldmm && cd /srv/coldmm && sudo python3 -m venv .venv
-```
+* **Admin → Overview** first thing: disputes, stuck payouts, low gas, offline
+  watcher, blocked coins.
+* **Backups**: nightly snapshot (timer / cron) + copy off the server. Test a
+  restore once: stop the app, copy a snapshot to `data/automm.sqlite3`, start.
+* **Secrets rotation**: a leaked `.env` means moving funds — create new
+  phrases, set them, and sweep old deal addresses with `wallet_tool.py sweep`
+  after their deals close (old deals keep using their own keys; never delete
+  an old phrase while any deal address from it may hold funds).
+* **Scaling**: one web + one worker handles thousands of deals a day. More
+  web threads: `WEB_THREADS`. Do not run a second server against a copy of the
+  database.
 
-**From Windows** there is no `rsync`, but Windows 10 and 11 ship `tar` and
-`scp`. Pack the project without the secrets, the database or the venv (run in
-PowerShell from anywhere):
+## Go-live checklist
 
-```powershell
-tar --exclude=.venv --exclude=data --exclude=.env --exclude=__pycache__ --exclude=.claude -czf "$HOME\coldmm.tar.gz" -C "C:\Auto mm" .
-```
-
-```powershell
-scp "$HOME\coldmm.tar.gz" you@your-server:/tmp/
-```
-
-and unpack it on the server instead of the `mv` above:
-
-```bash
-sudo mkdir -p /srv/coldmm && sudo tar xzf /tmp/coldmm.tar.gz -C /srv/coldmm && cd /srv/coldmm && sudo python3 -m venv .venv
-```
-
-```bash
-sudo /srv/coldmm/.venv/bin/pip install -r requirements.txt waitress
-```
-
-`waitress` is deliberately not in `requirements.txt` — it is only needed here.
-
-## 3. Configuration
-
-Write `/srv/coldmm/.env` by hand on the server. Never copy the development one
-up: it points at localhost, and its wallet phrase has been on your laptop.
-
-Start from the blank template and fill it in:
-
-```bash
-sudo cp /srv/coldmm/.env.example /srv/coldmm/.env && sudo nano /srv/coldmm/.env
-```
-
-Generate a **fresh** wallet phrase on the server and write it down offline:
-
-```bash
-sudo /srv/coldmm/.venv/bin/python /srv/coldmm/tools/newwallet.py
-```
-
-These differ from the development defaults and all of them matter:
-
-| Setting | Production value | Why |
-|---|---|---|
-| `BASE_URL` | `https://your-domain` | the `https://` prefix is what marks the session cookie Secure |
-| `HOST` | `127.0.0.1` | Caddy reaches it on localhost; never bind this publicly |
-| `PORT` | `8000` | must match the unit file and the Caddyfile |
-| `WALLET_EXPOSE_KEYS` | `false` | otherwise a moderator can reveal a spendable key in a browser |
-| `CHAIN_PROVIDER` | `blockcypher` | `mock` moves no real coins |
-| `NETWORK` | `mainnet` | |
-| `BLOCKCYPHER_TOKEN` | your token | the tokenless tier throttles within a few deals |
-| `REQUIRED_CONFIRMATIONS` | `2` | one confirmation is fine on a laptop, thin for real money |
-| `MAX_DEAL_USD` | what you will stand behind | |
-| `SMTP_HOST` etc. | a real provider | with SMTP empty, sign-in codes only print to the journal |
-| `ADMIN_EMAILS` | your address | these accounts get `/admin` |
-
-Then lock the file down — it holds the phrase that controls every deal's funds:
-
-```bash
-sudo chown -R coldmm:coldmm /srv/coldmm && sudo chmod 600 /srv/coldmm/.env
-```
-
-## 4. Service
-
-```bash
-sudo cp /srv/coldmm/deploy/coldmm.service /etc/systemd/system/coldmm.service
-```
-
-```bash
-sudo systemctl daemon-reload && sudo systemctl enable --now coldmm
-```
-
-```bash
-sudo systemctl status coldmm
-```
-
-The thread count in that unit is not arbitrary. Every open deal room holds one
-thread for its event stream, and waitress defaults to four — with the default,
-the fifth visitor hangs. If you would rather not think about it, set
-`SSE_ENABLED=false` and the rooms poll instead.
-
-## 5. TLS
-
-Point your domain's A record at the server **first**; Caddy fetches the
-certificate on the first request and needs DNS to already resolve.
-
-Edit the domain on line 10, then:
-
-```bash
-sudo cp /srv/coldmm/deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
-```
-
-That is the whole TLS setup. No certbot, no renewal cron.
-
-## 6. Prove it before taking money
-
-```bash
-sudo -u coldmm /srv/coldmm/.venv/bin/python /srv/coldmm/tools/wallet_tool.py preflight
-```
-
-It refuses to pass while the mock provider is on, no wallet is configured, or
-the chain API is unreachable.
-
-```bash
-sudo -u coldmm /srv/coldmm/.venv/bin/python /srv/coldmm/tools/mailtest.py you@example.com
-```
-
-Then open the site, sign in with a real code, and run one deal end to end with
-an amount you are willing to lose.
-
-## Backups
-
-**Back up the mnemonic and `data/automm.sqlite3` together.** Neither is any use
-alone — the phrase derives the keys, the database maps each deal to its
-derivation index. With only the phrase you cannot tell which address belongs to
-whom.
-
-`data/uploads/` holds the evidence files a moderator needs to judge a dispute,
-so it is worth copying too.
-
-```bash
-sudo tar czf ~/coldmm-$(date +%F).tar.gz -C /srv/coldmm data
-```
-
-Keep the phrase somewhere the server cannot reach. A backup of both, stored on
-the same machine, protects you from nothing.
-
-## Day to day
-
-```bash
-journalctl -u coldmm -f
-```
-
-```bash
-sudo systemctl restart coldmm
-```
-
-Restart after any change to `.env` or to Python. Edits to HTML, CSS or JS need
-only a browser refresh — those are served with an `?v=<mtime>` stamp, so a
-changed file is picked up on the next load.
-
-## Before you are live
-
-Hosting this publicly means holding other people's money in your name. Most
-countries regulate custodial money transmission, and "it is automated" is not a
-defence. Know where you stand before you accept a deposit from someone who is
-not you.
+- [ ] Seed phrases written down offline (two copies, two places); none in chat, email or cloud
+- [ ] Seeds supplied as `_FILE` or `_ENCRYPTED`, `.env` is `chmod 600`, `WALLET_EXPOSE_KEYS=false`
+- [ ] Old plaintext seed backups deleted (`data/backups/env-*.bak` from the old tool — see AUDIT.md 3.6)
+- [ ] `APP_ENV=production`, `MOCK_CHAINS=false`, `NETWORK=mainnet`, `BASE_URL=https://…`, strong `SECRET_KEY`
+- [ ] SMTP on your own domain with SPF/DKIM; `tools/mailtest.py` delivers to Gmail and Outlook inboxes
+- [ ] Paid RPC endpoints for every network; `preflight` all green
+- [ ] Fee addresses set for every chain family you charge on; fees/confirmations reviewed in Admin → Settings
+- [ ] Gas wallets funded on Polygon and BSC; low-gas thresholds (`gas_wallet_min`) sensible
+- [ ] `ADMIN_EMAILS` set; moderators know the dispute process; `MOD_ALERT_EMAILS` reaches someone
+- [ ] Every coin run end-to-end on its testnet (`tools/testnet_e2e.py`) and once for real with small amounts
+- [ ] HTTPS works, HTTP redirects, HSTS on; `/healthz` monitored
+- [ ] Nightly backups running and copied off-site; one restore tested
+- [ ] Firewall: only 22, 80, 443 open; SSH keys only; unattended upgrades on
+- [ ] Terms page (`/tos`) reviewed for your jurisdiction; you understand this is a custodial service

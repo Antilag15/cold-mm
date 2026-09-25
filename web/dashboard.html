@@ -1,68 +1,61 @@
 {% extends "base.html" %}
-{% block body_attrs %} class="app"{% endblock %}
-{% set nav_home = "/dashboard" %}
-{% block title %}Deals — {{ cfg.SITE_NAME }}{% endblock %}
+{% block title %}Your deals — {{ cfg.SITE_NAME }}{% endblock %}
+{% block home_link %}/dashboard{% endblock %}
+{% block body_class %}app{% endblock %}
 
-{% block nav_badge %}<span class="pill">{{ icon("globe") }} {{ cfg.NETWORK }}</span>{% endblock %}
-
-{% block nav_links %}
-  <span class="price-tag desk" id="price"></span>
-  {% if user.is_admin %}<a class="navlink desk" href="/admin">{{ icon("shield") }} Moderation</a>{% endif %}
+{% block nav %}
+  <a class="navlink desk on" href="/dashboard">{{ icon("grid") }} Deals</a>
+  {% if user.is_admin %}<a class="navlink desk" href="/admin">{{ icon("shield") }} Admin</a>{% endif %}
 {% endblock %}
 
-{% block nav_actions %}
-  <button class="btn btn-sm btn-user" onclick="openProfile()" title="Your profile">
-    <img src="{{ user.avatar_url }}" alt="">
-    <span class="desk">{{ user.username }}</span>
-  </button>
-  <button class="btn btn-sm btn-ghost btn-icon" onclick="logout()" title="Sign out"
-          aria-label="Sign out">{{ icon("log-out") }}</button>
+{% block nav_end %}
+  <span style="position:relative"><button class="icon-btn" id="bell" type="button" aria-label="Notifications">{{ icon("bell") }}</button></span>
+  <button class="user-chip" type="button" id="profileBtn" aria-label="Your profile"><img src="{{ user.avatar_url }}" alt=""><span class="desk">{{ user.username }}</span></button>
+  <button class="icon-btn" type="button" data-logout aria-label="Sign out">{{ icon("log-out") }}</button>
 {% endblock %}
 
 {% block content %}
-<main class="wrap" id="main">
-  <div class="page-head">
-    <div>
-      <div class="overline">{{ icon("user") }} @{{ user.username }}
-        · {{ user.deals_done }} completed
-        · {% if user.rating %}{{ user.rating }}★ rating{% else %}no rating yet{% endif %}</div>
-      <h1>Your deals</h1>
-    </div>
-    <div class="row">
-      <button class="btn" onclick="openJoin()">{{ icon("hash") }} Join with deal ID</button>
-      <button class="btn btn-primary" onclick="openCreate()">{{ icon("plus") }} New deal</button>
-    </div>
-  </div>
-
-  <div class="grid grid-4 stat-row" id="miniStats"></div>
-
-  <section class="card table-card">
-    <div class="table-bar">
-      <h2>Deals</h2>
-      <div class="seg" id="dealFilter" role="tablist" aria-label="Filter deals">
-        <button class="on" data-filter="all" role="tab" aria-selected="true">All<span class="n" data-n="all"></span></button>
-        <button data-filter="active" role="tab" aria-selected="false">Active<span class="n" data-n="active"></span></button>
-        <button data-filter="closed" role="tab" aria-selected="false">Closed<span class="n" data-n="closed"></span></button>
+<main class="page" id="main">
+  <div class="wrap">
+    <div class="page-head">
+      <div>
+        <div class="overline">{{ icon("user", "sm") }} @{{ user.username }}{% if user.rating %} · {{ user.rating }}★{% endif %}</div>
+        <h1>Your deals</h1>
+      </div>
+      <div class="row">
+        <button class="btn" type="button" id="joinBtn">{{ icon("hash") }} Join with code</button>
+        <button class="btn btn-primary" type="button" id="createBtn">{{ icon("plus") }} New deal</button>
       </div>
     </div>
-    <div class="table-scroll">
-      <table class="list deals">
-        <thead>
-          <tr><th>Deal</th><th>Role</th><th>Partner</th>
-              <th class="num">Amount</th><th>Status</th><th class="num">Updated</th></tr>
-        </thead>
-        <tbody id="rows">
-          <tr class="empty-row"><td colspan="6" class="muted cell-pad">Loading…</td></tr>
-        </tbody>
-      </table>
-    </div>
-  </section>
 
-  <div class="infobox" style="margin-top:18px">
-    {{ icon("shield-check") }}
-    <div><b>Only ever pay the address shown inside the deal room</b>, and only after
-    both sides have confirmed the roles and the amount. {{ cfg.SITE_NAME }} will never
-    message you first or ask for a payment anywhere else.</div>
+    <div id="invites"></div>
+
+    <div class="grid grid-4 stat-grid" id="stats" style="margin-bottom:18px">
+      {% for label in ["Open deals", "Completed", "Volume", "Success rate"] %}
+      <div class="card stat"><div class="k">{{ label }}</div><div class="skel line" style="width:60%;height:26px;margin-top:10px"></div></div>
+      {% endfor %}
+    </div>
+
+    <section class="card" aria-labelledby="dealsTitle">
+      <div class="row between" style="margin-bottom:14px">
+        <h2 id="dealsTitle" style="font-size:18px">Deals</h2>
+        <div class="row">
+          <label class="sr-only" for="search">Search deals</label>
+          <input class="input deal-search" id="search" type="search" placeholder="Search code, partner, coin…">
+          <div class="seg" role="tablist" aria-label="Filter deals">
+            <button class="on" type="button" data-filter="all" role="tab" aria-selected="true">All <span class="n" data-n="all"></span></button>
+            <button type="button" data-filter="active" role="tab" aria-selected="false">Active <span class="n" data-n="active"></span></button>
+            <button type="button" data-filter="closed" role="tab" aria-selected="false">Closed <span class="n" data-n="closed"></span></button>
+          </div>
+        </div>
+      </div>
+      <div class="deal-list" id="deals">
+        <div class="skel" style="height:64px"></div><div class="skel" style="height:64px"></div><div class="skel" style="height:64px"></div>
+      </div>
+    </section>
+
+    <div class="alert info" style="margin-top:18px">{{ icon("shield-check") }}
+      <div><b>Only ever pay the escrow address shown inside a deal room</b>, on the network it names. {{ cfg.SITE_NAME }} never asks for a payment anywhere else.</div></div>
   </div>
 </main>
 {% endblock %}
